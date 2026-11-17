@@ -2075,6 +2075,53 @@ namespace Opm {
             }
             auto rebalanced = this->balanceGroupTreeAtThpLimits_(
                 reportStepIdx, /*model_limits=*/true, deferred_logger);
+            // DEBUG: the balancer's split at the solved pressures against the
+            // network's rates, per well in both, measured as the landing
+            // mismatch is; one line per solve.
+            if (this->terminal_output_) {
+                constexpr Scalar kRateFloor = 1.0e-7;
+                const auto& network_rates = this->network_.lastGroupTreeUpdate().well_rates;
+                Scalar worst = 0;
+                std::string worst_well;
+                int wells = 0;
+                int above = 0;
+                for (const auto& [name, q] : network_rates) {
+                    const auto t = rebalanced.tree.find(name);
+                    if (t == rebalanced.tree.end()) {
+                        continue;
+                    }
+                    ++wells;
+                    Scalar diff = 0;
+                    for (int c = 0; c < 3; ++c) {
+                        const Scalar b = -t->second.rates[c];
+                        const Scalar scale = std::max(std::abs(b), std::abs(q[c]));
+                        if (scale > kRateFloor) {
+                            diff = std::max(diff, std::abs(b - q[c]) / scale);
+                        }
+                    }
+                    above += diff > Scalar{1.0e-3};
+                    if (worst_well.empty() || diff > worst) {
+                        worst = diff;
+                        worst_well = name;
+                    }
+                }
+                if (!worst_well.empty()) {
+                    const auto& node = rebalanced.tree.at(worst_well);
+                    const auto& q = network_rates.at(worst_well);
+                    const bool undefined = node.mode == Well::ProducerCMode::CMODE_UNDEFINED;
+                    const std::string mode = node.modeCategory == ProdNodeModeCategory::Group
+                        ? std::string("GRUP")
+                        : (undefined ? std::string("none") : WellProducerCMode2String(node.mode));
+                    deferred_logger.debug(fmt::format(
+                        "GroupTreeDebug rebalance at report step {}: {} wells, {} above 1e-3, "
+                        "worst {} {:.3g} (balancer {} O/W/G {:.6g}/{:.6g}/{:.6g}, "
+                        "network {:.6g}/{:.6g}/{:.6g} m3/d), solve {}",
+                        reportStepIdx, wells, above, worst_well, worst, mode,
+                        -node.rates[0] * unit::day, -node.rates[1] * unit::day,
+                        -node.rates[2] * unit::day, q[0] * unit::day, q[1] * unit::day,
+                        q[2] * unit::day, solve));
+                }
+            }
             if (!rebalanced.success || !rebalanced.valid) {
                 // The network keeps the tree it was solved for.
                 this->network().setBalancedGroupTree(solved_tree);
@@ -2574,7 +2621,46 @@ namespace Opm {
                         } else if (well->parallelWellInfo().isOwner()) {
                             localRates[well->name()] = limit->rates;
                         }
+                        // DEBUG: the model's limit where it differs from the
+                        // IPR estimate the balancer had before, and every
+                        // well that cannot lift in the model.
+                        if (well->parallelWellInfo().isOwner()) {
+                            const auto estimate = well->estimateStrictestProductionLimitForBalancer(
+                                this->wellState(), this->summaryState(), deferred_logger);
+                            const bool differs = !estimate.has_value() || estimate->first != limit->mode
+                                || std::abs(estimate->second - limit->value)
+                                    > Scalar{0.01} * std::max(estimate->second, limit->value);
+                            if (limit->capped || differs) {
+                                deferred_logger.debug(fmt::format(
+                                    "GroupTreeDebug balancer limit {}: model {} {:.6g} m3/d{} at thp {}; "
+                                    "estimate {}; cmode {}",
+                                    well->name(), WellProducerCMode2String(limit->mode),
+                                    limit->value * unit::day, limit->capped ? " (cannot lift)" : "",
+                                    thp.has_value() ? fmt::format("{:.3f} bar", *thp / unit::barsa)
+                                                    : std::string("none"),
+                                    estimate.has_value()
+                                        ? fmt::format("{} {:.6g} m3/d", WellProducerCMode2String(estimate->first),
+                                                      estimate->second * unit::day)
+                                        : std::string("none"),
+                                    WellProducerCMode2String(ws.production_cmode)));
+                            }
+                        }
                         continue;
+                    }
+                    // DEBUG: an open well the model cannot describe, or cannot
+                    // lift at its own THP limit.
+                    if (well->parallelWellInfo().isOwner() && capped_at_own_thp) {
+                        deferred_logger.debug(fmt::format(
+                            "GroupTreeDebug balancer limit {}: model cannot lift at own thp {:.3f} bar; "
+                            "old limit kept; cmode {}",
+                            well->name(), *thp / unit::barsa,
+                            WellProducerCMode2String(ws.production_cmode)));
+                    } else if (well->parallelWellInfo().isOwner()) {
+                        deferred_logger.debug(fmt::format(
+                            "GroupTreeDebug balancer limit {}: no model (table {}, has_ipr {}, shares {}); "
+                            "the IPR estimate is used",
+                            well->name(), data->second.vfp_table, data->second.has_ipr,
+                            data->second.phase_share.has_value()));
                     }
                 }
             }
