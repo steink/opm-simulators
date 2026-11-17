@@ -1802,6 +1802,13 @@ namespace Opm
                     "FLO {:.4g} m3/day", this->name(), round,
                     max_thp.flows ? (max_thp.capped ? "capped, " : "") : "cannot flow; ",
                     max_thp.thp / unit::barsa, max_thp.bhp / unit::barsa, max_thp.flo * unit::day));
+                // TEMPORARY: how that touching point comes about.
+                for (const auto& line : calc.describeMaxFlowingThp(well_state_copy, this->well_ecl_, rates, rho,
+                                                                  summary_state,
+                                                                  max_thp.flows ? max_thp.thp
+                                                                  : static_cast<Scalar>(table.getTHPAxis().front()))) {
+                    deferred_logger.debug(line);
+                }
                 if (!max_thp.flows) {
                     if (!found) {
                         out.status = Anchor::Status::NoFlow;
@@ -2179,6 +2186,13 @@ namespace Opm
         auto& deferred_logger = groupStateHelper.deferredLogger();
         const bool old_well_operable = this->operability_status_.isOperableAndSolvable();
         const bool reopened_by_network = std::exchange(reopened_by_network_, false);
+        // DEBUG (GrupStopDebug): the entry state, for a well this call stops on GRUP.
+        const bool dbg_was_stopped = this->wellIsStopped();
+        const auto dbg_cmode = well_state.well(this->indexOfWell()).production_cmode;
+        const auto dbg_group_target = well_state.well(this->indexOfWell()).group_target;
+        const auto dbg_rates = well_state.well(this->indexOfWell()).surface_rates;
+        const auto dbg_ipr_a = well_state.well(this->indexOfWell()).implicit_ipr_a;
+        const auto dbg_ipr_b = well_state.well(this->indexOfWell()).implicit_ipr_b;
 
         // A stop the group-tree workflow committed: keep it for the rest of this
         // global iteration, same treatment as a well kept stopped for too many
@@ -2295,6 +2309,112 @@ namespace Opm
                 const std::string ctx = iterCtx.inLocalSolve() ? " (NLDD domain solve)" : "";
                 deferred_logger.debug(" well " + this->name() + " gets REVIVED during iteration" + ctx);
                 this->changed_to_open_this_step_ = true;
+            }
+        }
+
+        // DEBUG (GrupStopDebug): a well this call stopped while on GRUP (on
+        // entry, or left there by the solve): where its group target lies on
+        // its tubing curve at the THP limit, with the IPR it had on entry.
+        const auto final_cmode = well_state.well(this->indexOfWell()).production_cmode;
+        if (!dbg_was_stopped && this->wellIsStopped() && this->isProducer()
+            && (dbg_cmode == Well::ProducerCMode::GRUP || final_cmode == Well::ProducerCMode::GRUP)) {
+            const auto& summary_state = simulator.vanguard().summaryState();
+            std::string msg = fmt::format("GrupStopDebug: well {} stopped in its own solve ({}), cmode {} -> {}",
+                                          this->name(), this->stopReasonToString(this->stopReason()),
+                                          WellProducerCMode2String(dbg_cmode),
+                                          WellProducerCMode2String(final_cmode));
+            const int table_no = this->well_ecl_.productionControls(summary_state).vfp_table_number;
+            const bool has_rates = std::any_of(dbg_rates.begin(), dbg_rates.end(),
+                                               [](const Scalar q) { return q < Scalar{0}; });
+            std::vector<std::string> extra;
+            if (!dbg_group_target.has_value()) {
+                msg += ": no group target on entry";
+            } else if (table_no <= 0) {
+                msg += ": no tubing table";
+            } else if (!has_rates) {
+                msg += fmt::format(": group target {} {} {:.5g} m3/d, no rates on entry",
+                                   dbg_group_target->group_name,
+                                   Group::ProductionCMode2String(dbg_group_target->production_cmode),
+                                   dbg_group_target->target_value * unit::day);
+            } else {
+                auto rates = dbg_rates;
+                this->adaptRatesForVFP(rates);
+                const auto& table = this->vfpProperties()->getProd()->getTable(table_no);
+                const Scalar qw = -rates[IndexTraits::waterPhaseIdx];
+                const Scalar qo = -rates[IndexTraits::oilPhaseIdx];
+                const Scalar qg = -rates[IndexTraits::gasPhaseIdx];
+                const Scalar flo_entry = -detail::getFlo(table, rates[IndexTraits::waterPhaseIdx],
+                                                         rates[IndexTraits::oilPhaseIdx],
+                                                         rates[IndexTraits::gasPhaseIdx]);
+                Scalar mode_rate = Scalar{-1};
+                switch (dbg_group_target->production_cmode) {
+                case Group::ProductionCMode::ORAT: mode_rate = qo; break;
+                case Group::ProductionCMode::WRAT: mode_rate = qw; break;
+                case Group::ProductionCMode::GRAT: mode_rate = qg; break;
+                case Group::ProductionCMode::LRAT: mode_rate = qo + qw; break;
+                default: break;
+                }
+                const Scalar target = dbg_group_target->target_value;
+                msg += fmt::format(": group target {} {} {:.5g} m3/d; entry rates O/W/G {:.5g}/{:.5g}/{:.5g} m3/d, "
+                                   "FLO {:.5g} m3/d",
+                                   dbg_group_target->group_name,
+                                   Group::ProductionCMode2String(dbg_group_target->production_cmode),
+                                   target * unit::day, qo * unit::day, qw * unit::day, qg * unit::day,
+                                   flo_entry * unit::day);
+                if (mode_rate > Scalar{0} && std::isfinite(target)) {
+                    const Scalar ratio = target / mode_rate;
+                    const Scalar flo_target = ratio * flo_entry;
+                    for (auto& q : rates) {
+                        q *= ratio;
+                    }
+                    const Scalar thp_limit = this->getTHPConstraint(summary_state);
+                    // The entry IPR, in a scratch well state.
+                    WellStateType state_copy = well_state;
+                    auto& ws_copy = state_copy.well(this->indexOfWell());
+                    ws_copy.implicit_ipr_a = dbg_ipr_a;
+                    ws_copy.implicit_ipr_b = dbg_ipr_b;
+                    const WellBhpThpCalculator calc(*this);
+                    const Scalar rho = this->getRefDensity();
+                    const auto window = calc.liftWindowAtThp(state_copy, this->well_ecl_, rates, rho,
+                                                             summary_state, thp_limit);
+                    const auto max_thp = calc.maxFlowingThp(state_copy, this->well_ecl_, rates, rho, summary_state);
+                    msg += fmt::format("; target FLO {:.5g} m3/d; THP limit {:.3f} bar, max flowing THP {}",
+                                       flo_target * unit::day, thp_limit / unit::barsa,
+                                       max_thp.flows ? fmt::format("{:.3f} bar{} (lowest stable FLO {:.5g} m3/d)",
+                                                                   max_thp.thp / unit::barsa,
+                                                                   max_thp.capped ? " (capped)" : "",
+                                                                   max_thp.flo * unit::day)
+                                                     : std::string("none"));
+                    if (!window.valid) {
+                        msg += "; at the THP limit: no rows (IPR not producing above the bhp limit)";
+                    } else {
+                        const bool falling = flo_target < window.flo_vfp_min;
+                        std::string where = "no lift window";
+                        if (window.flows) {
+                            where = flo_target < window.flo_low ? "below the lift window"
+                                  : flo_target > window.flo_high ? "above the lift window"
+                                                                 : "inside the lift window";
+                        }
+                        msg += fmt::format("; at the THP limit: lowest required bhp at FLO {:.5g} m3/d, lift "
+                                           "window {}, IPR FLO at bhp limit {:.5g} m3/d; VERDICT target {} "
+                                           "the tubing curve's minimum, {}",
+                                           window.flo_vfp_min * unit::day,
+                                           window.flows ? fmt::format("[{:.5g}, {:.5g}] m3/d",
+                                                                      window.flo_low * unit::day,
+                                                                      window.flo_high * unit::day)
+                                                        : std::string("none"),
+                                           window.flo_ipr_max * unit::day,
+                                           falling ? "below" : "at or above", where);
+                    }
+                    extra = calc.describeMaxFlowingThp(state_copy, this->well_ecl_, rates, rho, summary_state,
+                                                       thp_limit);
+                } else {
+                    msg += "; target mode not a surface rate the entry rates give";
+                }
+            }
+            deferred_logger.debug(msg);
+            for (const auto& line : extra) {
+                deferred_logger.debug(line);
             }
         }
     }

@@ -28,6 +28,7 @@
 
 #include <functional>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace Opm {
@@ -122,6 +123,37 @@ public:
                   const std::vector<Scalar>& rates,
                   const Scalar rho,
                   const SummaryState& summaryState) const;
+
+    //! TEMPORARY diagnostics: maxFlowingThp()'s inputs (fractions, FLO IPR,
+    //! adjustments) and the lift-margin rows at \p thp and at the THP knots
+    //! around it -- the bhp the table requires and the bhp the IPR has
+    //! available at each FLO point, and their difference.
+    std::vector<std::string>
+    describeMaxFlowingThp(const WellState<Scalar, IndexTraits>& well_state,
+                          const Well& well,
+                          const std::vector<Scalar>& rates,
+                          const Scalar rho,
+                          const SummaryState& summaryState,
+                          const Scalar thp) const;
+
+    //! TEMPORARY diagnostics: the tubing curve at \p thp against the well's
+    //! FLO IPR, on the lift-margin rows (FLO 0, the table's FLO knots, the
+    //! IPR's FLO at the bhp limit). FLO along the table's positive axis.
+    struct LiftWindow
+    {
+        bool valid{false};    //!< rows available (IPR producing above the bhp limit)
+        Scalar flo_vfp_min{0};//!< FLO where the required bhp is lowest; it falls with FLO below it
+        bool flows{false};    //!< the IPR lifts the well somewhere at thp
+        Scalar flo_low{0};    //!< lowest FLO the IPR lifts the well at (first crossing)
+        Scalar flo_high{0};   //!< highest FLO it lifts the well at (last crossing)
+        Scalar flo_ipr_max{0};//!< the IPR's FLO at the bhp limit
+    };
+    LiftWindow liftWindowAtThp(const WellState<Scalar, IndexTraits>& well_state,
+                               const Well& well,
+                               const std::vector<Scalar>& rates,
+                               const Scalar rho,
+                               const SummaryState& summaryState,
+                               const Scalar thp) const;
 
   bool isStableSolution(const WellState<Scalar, IndexTraits>& well_state,
                         const Well& well,
