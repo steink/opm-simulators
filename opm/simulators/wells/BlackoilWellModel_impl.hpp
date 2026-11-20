@@ -1961,7 +1961,10 @@ namespace Opm {
         // B4: commit the categorization and targets, and hand the production
         // node pressures to the wells as THP limits (group-tree nodes
         // undamped; a tree the solve gave up on keeps the fixed-point update,
-        // which then needs further rounds).
+        // which then needs further rounds). The group-controlled wells then
+        // take the network's allocation from the same solve in place of the
+        // balancer's targets, which were computed at the previous node
+        // pressures: A3 then lands where the network put them.
         const bool balancer_changed = commitBalancedTree_(tree, /*commitRates=*/false, deferred_logger);
         this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
         const Scalar network_imbalance = grid().comm().max(
@@ -1969,6 +1972,7 @@ namespace Opm {
                                            param_.network_pressure_update_damping_factor_,
                                            param_.network_max_pressure_update_in_bars_ * unit::barsa,
                                            details::DomainScope::Production));
+        this->network_.commitGroupTreeAllocations(reportStepIdx, deferred_logger);
 
         // A3: solve the wells at the committed constraints.
         OPM_BEGIN_PARALLEL_TRY_CATCH();

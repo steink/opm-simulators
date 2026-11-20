@@ -1311,3 +1311,31 @@ BOOST_FIXTURE_TEST_CASE(categorization_check_capacity_and_limits, Fixture)
     BOOST_CHECK(hasIssue(issues, Issue::Kind::PinnedOverCapacity, "P1"));
     BOOST_CHECK(!hasIssue(issues, Issue::Kind::NegativeLambda, "A"));
 }
+
+// The network's allocation to the group-controlled wells: guide rate x lambda
+// in the Active node's mode, what the THP well leaves of the target; with a
+// target below the THP well's rate, a negative lambda.
+BOOST_FIXTURE_TEST_CASE(group_allocations, Fixture)
+{
+    const auto solved = solveGroupAndThp(props, 800.0, 40.0, 70.0);
+    BOOST_REQUIRE(solved.result.converged);
+    const auto allocations = solved.sys.groupAllocations(solved.result);
+    BOOST_REQUIRE_EQUAL(allocations.size(), 1u);
+    const auto& a = allocations.front();
+    BOOST_CHECK_EQUAL(a.name, "A");
+    BOOST_CHECK(a.mode == Opm::Well::ProducerCMode::ORAT);
+    BOOST_REQUIRE(a.lambda.has_value());
+    BOOST_CHECK_GT(*a.lambda, 0.0);
+    BOOST_REQUIRE_EQUAL(a.wells.size(), 1u);
+    BOOST_CHECK_EQUAL(a.wells[0].first, "G1");
+    BOOST_CHECK_CLOSE(a.wells[0].second, 300.0 * *a.lambda, 1e-8);
+    BOOST_CHECK_CLOSE(a.wells[0].second, solved.result.well_phase_rates[0][0], 1e-8);
+    BOOST_CHECK_CLOSE(a.wells[0].second + solved.result.well_phase_rates[1][0], 800.0 * kM3d, 1e-6);
+
+    const auto negative = solveGroupAndThp(props, 100.0, 40.0, 70.0);
+    BOOST_REQUIRE(negative.result.converged);
+    const auto negative_allocations = negative.sys.groupAllocations(negative.result);
+    BOOST_REQUIRE_EQUAL(negative_allocations.size(), 1u);
+    BOOST_REQUIRE(negative_allocations.front().lambda.has_value());
+    BOOST_CHECK_LT(*negative_allocations.front().lambda, 0.0);
+}

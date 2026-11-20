@@ -282,6 +282,16 @@ public:
                                 const bool offerReopenCandidates,
                                 DeferredLogger& deferred_logger);
 
+    /// Commit the network's converged state to the group-controlled wells:
+    /// each local producer the last production updatePressures() solved as
+    /// group-controlled takes the network's allocation (guide rate x lambda,
+    /// in its Active group's mode) as its group target, so that its own solve
+    /// lands where the network put it. Its THP limit is already that solve's
+    /// node pressure. An Active group with a negative lambda keeps the
+    /// balancer's targets (no allocation to commit), and so does a well whose
+    /// target is not for that group and mode. Logged at debug level.
+    void commitGroupTreeAllocations(const int reportStepIdx, DeferredLogger& deferred_logger);
+
     /// Assemble the network Jacobian from the VFP table derivatives instead of
     /// differencing the residual.
     void useAnalyticJacobian(const bool on) { analytic_jacobian_ = on; }
@@ -387,14 +397,24 @@ protected:
     // Domain-scoped pressure state to avoid collisions between production and injection networks.
     std::array<std::map<std::string, Scalar>, details::domainIndex(details::NetworkDomain::Count)> domain_node_pressures_;
     std::array<std::map<std::string, data::BranchData>, details::domainIndex(details::NetworkDomain::Count)> domain_branch_data_;
-    /// Node pressures from the group-tree solve for one production network
-    /// root, or nullopt if it cannot be done (logged at debug level) -- the
-    /// caller then keeps the fixed-point result for that tree.
-    std::optional<std::map<std::string, Scalar>>
-    groupTreeProductionNodePressures(const Network::ExtNetwork& network,
-                                     const int reportStepIdx,
-                                     const Network::Node& root,
-                                     const ProdGroupTreeBalancer::Tree<Scalar>& balancedTree) const;
+    /// The group-tree solve for one production network root, as
+    /// updatePressures() uses it: the node pressures, and from a converged
+    /// solve what it allocates to the group-controlled wells.
+    struct GroupTreeProductionSolution {
+        std::map<std::string, Scalar> node_pressures;
+        std::vector<typename NetworkSolve::GroupTreeSystem<Scalar>::GroupAllocation> allocations;
+    };
+    /// nullopt if the solve cannot be done (logged at debug level): the caller
+    /// then keeps the fixed-point result for that tree.
+    std::optional<GroupTreeProductionSolution>
+    groupTreeProductionSolution(const Network::ExtNetwork& network,
+                                const int reportStepIdx,
+                                const Network::Node& root,
+                                const ProdGroupTreeBalancer::Tree<Scalar>& balancedTree) const;
+    /// The allocations of the converged group-tree solves of the last
+    /// production updatePressures(), whose node pressures the wells have as
+    /// THP limits (see commitGroupTreeAllocations()).
+    std::vector<typename NetworkSolve::GroupTreeSystem<Scalar>::GroupAllocation> group_tree_allocations_;
 
     /// The per-well data NetworkSolve::GroupTreeSystem::WellNetworkData needs
     /// (vfp table, ipr_a/b, network-branch efficiency, ...), gathered MPI-safely:
@@ -407,8 +427,8 @@ protected:
     gatherWellNetworkDataForGroupTree(const int reportStepIdx) const;
 
     /// Everything through NetworkSolve::solve() for one production network
-    /// root, keeping the system and the result (groupTreeProductionNodePressures()
-    /// only needs the pressures; updateGroupTreeOpenSet() needs both). nullopt
+    /// root, keeping the system and the result (groupTreeProductionSolution()
+    /// needs the result only; updateGroupTreeOpenSet() needs both). nullopt
     /// on anything the group-tree solve gives up on, logged at debug level.
     struct GroupTreeSolve {
         NetworkSolve::GroupTreeSystem<Scalar> system;

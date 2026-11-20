@@ -28,6 +28,7 @@
 #include <opm/material/fluidsystems/BlackOilDefaultFluidSystemIndices.hpp>
 
 #include <opm/input/eclipse/Schedule/Schedule.hpp>
+#include <opm/input/eclipse/Schedule/Group/Group.hpp>
 #include <opm/input/eclipse/Schedule/Group/GuideRate.hpp>
 #include <opm/input/eclipse/Schedule/Network/Balance.hpp>
 
@@ -101,6 +102,24 @@ namespace details {
     }
 
 } // namespace details
+
+namespace {
+
+// The group control mode of the targets the balancer gives the wells of an
+// Active node in \p mode (ProdGroupTreeBalancer's wellModeToGroupMode()).
+Group::ProductionCMode groupProductionMode(const Well::ProducerCMode mode)
+{
+    switch (mode) {
+    case Well::ProducerCMode::ORAT: return Group::ProductionCMode::ORAT;
+    case Well::ProducerCMode::WRAT: return Group::ProductionCMode::WRAT;
+    case Well::ProducerCMode::GRAT: return Group::ProductionCMode::GRAT;
+    case Well::ProducerCMode::LRAT: return Group::ProductionCMode::LRAT;
+    case Well::ProducerCMode::RESV: return Group::ProductionCMode::RESV;
+    default: return Group::ProductionCMode::NONE;
+    }
+}
+
+} // namespace
 
 // The group-tree network solve: full steps, and from iteration 20 a line
 // search, to break the cycles full steps can fall into.
@@ -1186,22 +1205,87 @@ logCategorizationCheck(const GroupTreeSolve& solved,
 }
 
 template<typename Scalar, typename IndexTraits>
-std::optional<std::map<std::string, Scalar>>
+std::optional<typename BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::GroupTreeProductionSolution>
 BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::
-groupTreeProductionNodePressures(const Network::ExtNetwork& network,
-                                 const int reportStepIdx,
-                                 const Network::Node& root,
-                                 const ProdGroupTreeBalancer::Tree<Scalar>& balancedTree) const
+groupTreeProductionSolution(const Network::ExtNetwork& network,
+                            const int reportStepIdx,
+                            const Network::Node& root,
+                            const ProdGroupTreeBalancer::Tree<Scalar>& balancedTree) const
 {
     const auto solved = solveGroupTree(network, reportStepIdx, root, balancedTree);
     if (!solved.has_value()) {
         return std::nullopt;
     }
-    std::map<std::string, Scalar> pressures;
+    GroupTreeProductionSolution out;
     for (std::size_t n = 0; n < solved->order.size(); ++n) {
-        pressures[solved->order[n]] = solved->result.node_pressure[n];
+        out.node_pressures[solved->order[n]] = solved->result.node_pressure[n];
     }
-    return pressures;
+    // An unconverged solve's best iterate places the nodes, but allocates
+    // nothing: the wells keep the balancer's targets.
+    if (solved->result.converged) {
+        out.allocations = solved->system.groupAllocations(solved->result);
+    }
+    return out;
+}
+
+template<typename Scalar, typename IndexTraits>
+void BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::
+commitGroupTreeAllocations(const int reportStepIdx, DeferredLogger& deferred_logger)
+{
+    auto& well_state = well_model_.wellState();
+    int committed = 0;
+    // The largest change of a target, relative to the larger of the two.
+    std::string largest;
+    Scalar largest_rel = 0, largest_from = 0, largest_to = 0;
+    std::vector<std::string> kept;
+    for (const auto& alloc : this->group_tree_allocations_) {
+        if (!alloc.lambda.has_value() || *alloc.lambda < Scalar{0}) {
+            kept.push_back(fmt::format("{} ({})", alloc.name,
+                                       alloc.lambda.has_value() ? "negative lambda"
+                                                                : "no guide rate"));
+            continue;
+        }
+        const auto group_mode = groupProductionMode(alloc.mode);
+        for (const auto& [name, rate] : alloc.wells) {
+            if (!well_state.has(name)) {
+                continue;   // not on this rank
+            }
+            auto& ws = well_state.well(name);
+            if (ws.production_cmode != Well::ProducerCMode::GRUP || !ws.group_target.has_value()
+                || ws.use_group_target_fallback || ws.group_target->group_name != alloc.name
+                || ws.group_target->production_cmode != group_mode) {
+                kept.push_back(fmt::format("{} (target {} {})", name,
+                                           ws.group_target.has_value() ? ws.group_target->group_name
+                                                                       : std::string("none"),
+                                           ws.group_target.has_value()
+                                               ? Group::ProductionCMode2String(ws.group_target->production_cmode)
+                                               : std::string("-")));
+                continue;
+            }
+            const Scalar from = ws.group_target->target_value;
+            const Scalar scale = std::max(std::abs(from), std::abs(rate));
+            const Scalar rel = scale > Scalar{0} ? std::abs(rate - from) / scale : Scalar{0};
+            if (largest.empty() || rel > largest_rel) {
+                largest = name;
+                largest_rel = rel;
+                largest_from = from;
+                largest_to = rate;
+            }
+            ws.group_target->target_value = rate;
+            ++committed;
+        }
+    }
+    if (committed == 0 && kept.empty()) {
+        return;
+    }
+    deferred_logger.debug(fmt::format(
+        "GroupTreeCommit at report step {}: {} group-controlled well(s) take the network's allocation{}{}",
+        reportStepIdx, committed,
+        largest.empty() ? std::string{}
+                        : fmt::format("; largest change {} {:.6g} -> {:.6g} m3/d ({:.2g})", largest,
+                                      largest_from * unit::day, largest_to * unit::day, largest_rel),
+        kept.empty() ? std::string{}
+                     : fmt::format("; balancer's targets kept: {}", fmt::join(kept, ", "))));
 }
 
 template<typename Scalar, typename IndexTraits>
@@ -1352,6 +1436,7 @@ updatePressures(const int reportStepIdx,
         }
         NetworkPressures result;
         if (network.domain == details::NetworkDomain::Production) {
+            this->group_tree_allocations_.clear();
             result = this->computePressures(network.network.get(),
                                             *well_model_.getVFPProperties().getProd(),
                                             well_model_.schedule().getUnits(),
@@ -1361,12 +1446,15 @@ updatePressures(const int reportStepIdx,
                 // Per independent root; a tree the group-tree solve declines
                 // keeps the fixed-point answer computed above.
                 for (const auto& tree : independentRoots(network.network.get())) {
-                    if (auto solved = this->groupTreeProductionNodePressures(
+                    if (auto solved = this->groupTreeProductionSolution(
                             network.network.get(), reportStepIdx, tree.get(), *this->balanced_group_tree_)) {
-                        for (const auto& [name, pressure] : *solved) {
+                        for (const auto& [name, pressure] : solved->node_pressures) {
                             result.node_pressures[name] = pressure;
                             result.invalid_nodes.erase(name);
                             group_tree_nodes.insert(name);
+                        }
+                        for (auto& alloc : solved->allocations) {
+                            this->group_tree_allocations_.push_back(std::move(alloc));
                         }
                     }
                 }
