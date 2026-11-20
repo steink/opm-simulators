@@ -292,6 +292,20 @@ public:
     /// target is not for that group and mode. Logged at debug level.
     void commitGroupTreeAllocations(const int reportStepIdx, DeferredLogger& deferred_logger);
 
+    /// What the last production updatePressures() placed with the group-tree
+    /// solve, for deciding whether a group-tree round confirms itself.
+    struct GroupTreeUpdate
+    {
+        /// Every production network root placed by a converged group-tree
+        /// solve (none on the fixed-point fallback).
+        bool all_converged = false;
+        /// The categorization check found nothing in any of those solves.
+        bool consistent = false;
+        /// Each well's own rates in those solves, [oil, water, gas], positive.
+        std::unordered_map<std::string, std::array<Scalar, 3>> well_rates;
+    };
+    const GroupTreeUpdate& lastGroupTreeUpdate() const { return last_group_tree_update_; }
+
     /// Assemble the network Jacobian from the VFP table derivatives instead of
     /// differencing the residual.
     void useAnalyticJacobian(const bool on) { analytic_jacobian_ = on; }
@@ -403,6 +417,10 @@ protected:
     struct GroupTreeProductionSolution {
         std::map<std::string, Scalar> node_pressures;
         std::vector<typename NetworkSolve::GroupTreeSystem<Scalar>::GroupAllocation> allocations;
+        bool converged = false;
+        bool consistent = false;   // the categorization check found nothing
+        /// Each well's own rates, [oil, water, gas], positive.
+        std::vector<std::pair<std::string, std::array<Scalar, 3>>> well_rates;
     };
     /// nullopt if the solve cannot be done (logged at debug level): the caller
     /// then keeps the fixed-point result for that tree.
@@ -415,6 +433,8 @@ protected:
     /// production updatePressures(), whose node pressures the wells have as
     /// THP limits (see commitGroupTreeAllocations()).
     std::vector<typename NetworkSolve::GroupTreeSystem<Scalar>::GroupAllocation> group_tree_allocations_;
+    /// See lastGroupTreeUpdate().
+    GroupTreeUpdate last_group_tree_update_;
 
     /// The per-well data NetworkSolve::GroupTreeSystem::WellNetworkData needs
     /// (vfp table, ipr_a/b, network-branch efficiency, ...), gathered MPI-safely:
@@ -438,6 +458,8 @@ protected:
         /// with them (GroupTreeSystem::nodeMargin() negative): stopped by
         /// updateGroupTreeOpenSet(), not reopened.
         std::vector<std::string> network_cliff_wells;
+        /// The categorization check found nothing (logCategorizationCheck()).
+        bool consistent = false;
     };
     /// With \p offerReopenCandidates, stopped wells with a usable trial IPR
     /// enter the system as reopen candidates (see
@@ -453,8 +475,9 @@ protected:
     /// solved with (GroupTreeSystem::checkCategorization(), with the wells'
     /// own limits from the schedule, plus the pass-through groups of
     /// \p balancedTree against their own limits) and log what does not hold:
-    /// one line per solve and one per issue, at debug level.
-    void logCategorizationCheck(const GroupTreeSolve& solved,
+    /// one line per solve and one per issue, at debug level. Returns true if
+    /// nothing was found; the same on every rank, logged on rank 0.
+    bool logCategorizationCheck(const GroupTreeSolve& solved,
                                 const int reportStepIdx,
                                 const ProdGroupTreeBalancer::Tree<Scalar>& balancedTree) const;
 

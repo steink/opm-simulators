@@ -77,6 +77,7 @@
 #include <opm/simulators/wells/WellState.hpp>
 #include <opm/simulators/wells/rescoup/RescoupProxy.hpp>
 
+#include <array>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -734,6 +735,15 @@ template<class Scalar> class WellContributions;
             /// on is off at the operating point the wells actually reached.
             /// Global over ranks; wells above a small threshold are logged.
             Scalar groupTreeIprMismatch_(DeferredLogger& deferred_logger) const;
+
+            /// Largest relative difference, over the open balancer-owned local
+            /// producers in \p network_rates (the last production network
+            /// update's rates per well) and their phases, between the rate a
+            /// well now produces and the network's rate for it: how far the
+            /// wells' own solves land from where the network put them. Global
+            /// over ranks; wells above a small threshold are logged.
+            Scalar groupTreeLandingMismatch_(const std::unordered_map<std::string, std::array<Scalar, 3>>& network_rates,
+                                             DeferredLogger& deferred_logger) const;
 
             /// Per local producer: the implicit IPR (a, b) the last group-tree
             /// network solve used, see snapshotGroupTreeIprs_().

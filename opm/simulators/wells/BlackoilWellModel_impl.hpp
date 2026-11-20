@@ -1975,6 +1975,12 @@ namespace Opm {
         this->network_.commitGroupTreeAllocations(reportStepIdx, deferred_logger);
 
         // A3: solve the wells at the committed constraints.
+        std::unordered_set<std::string> stopped_before_a3;
+        for (const auto& well : well_container_) {
+            if (this->balancerOwnsProductionControl_(*well) && well->wellIsStopped()) {
+                stopped_before_a3.insert(well->name());
+            }
+        }
         OPM_BEGIN_PARALLEL_TRY_CATCH();
         prepareWellsBeforeAssembling(dt);
         OPM_END_PARALLEL_TRY_CATCH_LOG(deferred_logger,
@@ -1986,15 +1992,39 @@ namespace Opm {
         // reached: above tolerance, B's answer rests on a stale linearisation
         // and another round re-balances with A3's fresh IPRs.
         const Scalar ipr_mismatch = this->groupTreeIprMismatch_(deferred_logger);
+        const bool local_solves_disagree = this->localSolvesDisagreeWithBalancer_();
+
+        // A round confirms itself when the wells' own solves reproduce the
+        // network state just committed: every production root placed by a
+        // converged group-tree solve whose categorization the check finds
+        // consistent; the wells on the committed controls, none stopped or
+        // reopened in A3; and each at the network's rates for it, within the
+        // IPR tolerance. Another round would only re-solve the same network.
+        bool open_set_kept = true;
+        for (const auto& well : well_container_) {
+            if (this->balancerOwnsProductionControl_(*well)
+                && well->wellIsStopped() != (stopped_before_a3.count(well->name()) > 0)) {
+                open_set_kept = false;
+                break;
+            }
+        }
+        const auto& update = this->network_.lastGroupTreeUpdate();
+        const Scalar landing_mismatch = this->groupTreeLandingMismatch_(update.well_rates, deferred_logger);
+        const bool confirmed = param_.group_tree_confirm_round_
+            && grid().comm().min(static_cast<int>(update.all_converged && update.consistent
+                                                   && open_set_kept)) > 0
+            && !local_solves_disagree
+            && ipr_mismatch <= param_.group_tree_ipr_tolerance_
+            && landing_mismatch <= param_.group_tree_ipr_tolerance_;
         if (this->terminal_output_) {
             deferred_logger.debug(fmt::format("GroupTreeWorkflow: report step {} round done: "
                                               "node pressure change {:.3g} bar, IPR mismatch {:.3g}, "
-                                              "categorization changed {}",
+                                              "categorization changed {}, landing mismatch {:.3g}, "
+                                              "confirmed {}",
                                               reportStepIdx, network_imbalance / unit::barsa,
-                                              ipr_mismatch, balancer_changed));
+                                              ipr_mismatch, balancer_changed, landing_mismatch, confirmed));
         }
 
-        const bool local_solves_disagree = this->localSolvesDisagreeWithBalancer_();
         well_group_control_changed = well_group_control_changed || balancer_changed
             || local_solves_disagree;
 
@@ -2012,9 +2042,56 @@ namespace Opm {
         // Node pressures still moving covers a tree the group-tree solve gave
         // up on (relaxed update); for a solved tree the IPR mismatch is the
         // actual convergence measure.
-        const bool more_network_update = this->network_.active()
+        const bool more_network_update = this->network_.active() && !confirmed
             && (network_imbalance > tolerance || ipr_mismatch > param_.group_tree_ipr_tolerance_);
         return {well_group_control_changed, more_network_update, network_imbalance};
+    }
+
+    template<typename TypeTag>
+    typename BlackoilWellModel<TypeTag>::Scalar
+    BlackoilWellModel<TypeTag>::
+    groupTreeLandingMismatch_(const std::unordered_map<std::string, std::array<Scalar, 3>>& network_rates,
+                              DeferredLogger& deferred_logger) const
+    {
+        // Rates below this (about 0.01 m3/day) carry no information.
+        constexpr Scalar kRateFloor = 1.0e-7;
+        constexpr Scalar kLogThreshold = 1.0e-3;
+        const auto& pu = this->phaseUsage();
+        const std::array<int, 3> pos{pu.canonicalToActivePhaseIdx(IndexTraits::oilPhaseIdx),
+                                     pu.canonicalToActivePhaseIdx(IndexTraits::waterPhaseIdx),
+                                     pu.canonicalToActivePhaseIdx(IndexTraits::gasPhaseIdx)};
+        Scalar worst = 0.0;
+        for (const auto& well : well_container_) {
+            const auto it = network_rates.find(well->name());
+            if (it == network_rates.end() || !well->parallelWellInfo().isOwner()
+                || !this->balancerOwnsProductionControl_(*well) || well->wellIsStopped()) {
+                continue;
+            }
+            const auto& ws = this->wellState().well(well->indexOfWell());
+            if (ws.status != WellStatus::OPEN) {
+                continue;
+            }
+            Scalar well_worst = 0.0;
+            for (int c = 0; c < 3; ++c) {
+                if (pos[c] < 0) {
+                    continue;
+                }
+                // The network's rates are positive for production, the well state's negative.
+                const Scalar network = it->second[c];
+                const Scalar actual = -ws.surface_rates[pos[c]];
+                const Scalar scale = std::max(std::abs(network), std::abs(actual));
+                if (scale > kRateFloor) {
+                    well_worst = std::max(well_worst, std::abs(actual - network) / scale);
+                }
+            }
+            if (well_worst > kLogThreshold) {
+                deferred_logger.debug(fmt::format("GroupTreeWorkflow: well {} lands {:.3g} off the network's "
+                                                  "rates (cmode {})", well->name(), well_worst,
+                                                  WellProducerCMode2String(ws.production_cmode)));
+            }
+            worst = std::max(worst, well_worst);
+        }
+        return grid().comm().max(worst);
     }
 
     template<typename TypeTag>

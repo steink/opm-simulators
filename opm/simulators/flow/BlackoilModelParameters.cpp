@@ -132,6 +132,7 @@ BlackoilModelParameters<Scalar>::BlackoilModelParameters()
     enable_group_tree_balancer_ = Parameters::Get<Parameters::EnableGroupTreeBalancer>();
     group_tree_balancer_tolerance_ = Parameters::Get<Parameters::GroupTreeBalancerTolerance<Scalar>>();
     group_tree_ipr_tolerance_ = Parameters::Get<Parameters::GroupTreeIprTolerance<Scalar>>();
+    group_tree_confirm_round_ = Parameters::Get<Parameters::GroupTreeConfirmRound>();
     group_tree_stop_hold_ = Parameters::Get<Parameters::GroupTreeStopHold>();
     log_well_anchors_ = Parameters::Get<Parameters::LogWellAnchors>();
     group_tree_initialization_ = Parameters::Get<Parameters::GroupTreeInitialization>();
@@ -366,6 +367,11 @@ void BlackoilModelParameters<Scalar>::registerParameters()
         ("Relative well-rate tolerance on the IPRs the group-tree network solve used, measured "
          "after the wells' own solves; above it the group-tree workflow re-balances with fresh "
          "IPRs (--network-solver=group-tree with the group-tree balancer)");
+    Parameters::Register<Parameters::GroupTreeConfirmRound>
+        ("End a group-tree network round once it confirms itself: every production network root "
+         "solved and its state committed, its categorization consistent, and the wells' own "
+         "solves landing where the network put them (within --group-tree-ipr-tolerance), "
+         "rather than doing a further round to see the node pressures stay put");
     Parameters::Register<Parameters::GroupTreeStopHold>
         ("How long a well stop decided by the group-tree network solve is held in the wells' "
          "own solves before they may reopen it: 'iteration' (one global iteration), "

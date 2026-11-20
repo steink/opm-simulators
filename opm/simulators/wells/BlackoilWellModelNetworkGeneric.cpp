@@ -937,12 +937,12 @@ solveGroupTree(const Network::ExtNetwork& network,
     }
     GroupTreeSolve solved{std::move(system), std::move(order), std::move(result),
                           std::move(network_cliff_wells)};
-    logCategorizationCheck(solved, reportStepIdx, balancedTree);
+    solved.consistent = logCategorizationCheck(solved, reportStepIdx, balancedTree);
     return solved;
 }
 
 template<typename Scalar, typename IndexTraits>
-void BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::
+bool BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::
 logCategorizationCheck(const GroupTreeSolve& solved,
                        const int reportStepIdx,
                        const ProdGroupTreeBalancer::Tree<Scalar>& balancedTree) const
@@ -950,10 +950,8 @@ logCategorizationCheck(const GroupTreeSolve& solved,
     using Sys = NetworkSolve::GroupTreeSystem<Scalar>;
     using Issue = typename Sys::CategorizationIssue;
     using CMode = Well::ProducerCMode;
-    // The solve is the same on every rank.
-    if (well_model_.comm().rank() != 0) {
-        return;
-    }
+    // The solve and everything checked against are the same on every rank,
+    // and so is the verdict; it is logged once.
     const auto& schedule = well_model_.schedule();
     const auto& summary_state = well_model_.summaryState();
     const auto& system = solved.system;
@@ -1096,6 +1094,11 @@ logCategorizationCheck(const GroupTreeSolve& solved,
         }
     }
 
+    const bool consistent = issues.empty() && pass_through.empty();
+    if (well_model_.comm().rank() != 0) {
+        return consistent;
+    }
+
     // One line per solve (to count how often a solve ends with its
     // categorization contradicted), one per issue.
     const auto log = [this](const std::string& msg) {
@@ -1107,10 +1110,10 @@ logCategorizationCheck(const GroupTreeSolve& solved,
     };
     const auto& root = solved.order.front();
     const std::string state = result.converged ? "converged" : "best iterate";
-    if (issues.empty() && pass_through.empty()) {
+    if (consistent) {
         log(fmt::format("GroupTreeCheck under {} at report step {} ({}): consistent", root, reportStepIdx,
                         state));
-        return;
+        return consistent;
     }
     const std::array<std::pair<typename Issue::Kind, const char*>, 7> kinds{{
         {Issue::Kind::NegativeLambda, "negative lambda"},
@@ -1202,6 +1205,7 @@ logCategorizationCheck(const GroupTreeSolve& solved,
                         "limit {:.6g}", p.name, rate(p.value), modeName(p.mode),
                         rate(p.bound)));
     }
+    return consistent;
 }
 
 template<typename Scalar, typename IndexTraits>
@@ -1222,8 +1226,13 @@ groupTreeProductionSolution(const Network::ExtNetwork& network,
     }
     // An unconverged solve's best iterate places the nodes, but allocates
     // nothing: the wells keep the balancer's targets.
-    if (solved->result.converged) {
+    out.converged = solved->result.converged;
+    out.consistent = solved->consistent;
+    if (out.converged) {
         out.allocations = solved->system.groupAllocations(solved->result);
+        for (int w = 0; w < solved->system.numWells(); ++w) {
+            out.well_rates.emplace_back(solved->system.wells()[w].name, solved->result.well_phase_rates[w]);
+        }
     }
     return out;
 }
@@ -1437,6 +1446,10 @@ updatePressures(const int reportStepIdx,
         NetworkPressures result;
         if (network.domain == details::NetworkDomain::Production) {
             this->group_tree_allocations_.clear();
+            this->last_group_tree_update_ = {};
+            this->last_group_tree_update_.all_converged
+                = this->group_tree_solver_ && this->balanced_group_tree_.has_value();
+            this->last_group_tree_update_.consistent = true;
             result = this->computePressures(network.network.get(),
                                             *well_model_.getVFPProperties().getProd(),
                                             well_model_.schedule().getUnits(),
@@ -1445,17 +1458,27 @@ updatePressures(const int reportStepIdx,
             if (this->group_tree_solver_ && this->balanced_group_tree_.has_value()) {
                 // Per independent root; a tree the group-tree solve declines
                 // keeps the fixed-point answer computed above.
+                auto& update = this->last_group_tree_update_;
                 for (const auto& tree : independentRoots(network.network.get())) {
-                    if (auto solved = this->groupTreeProductionSolution(
-                            network.network.get(), reportStepIdx, tree.get(), *this->balanced_group_tree_)) {
-                        for (const auto& [name, pressure] : solved->node_pressures) {
-                            result.node_pressures[name] = pressure;
-                            result.invalid_nodes.erase(name);
-                            group_tree_nodes.insert(name);
-                        }
-                        for (auto& alloc : solved->allocations) {
-                            this->group_tree_allocations_.push_back(std::move(alloc));
-                        }
+                    auto solved = this->groupTreeProductionSolution(
+                        network.network.get(), reportStepIdx, tree.get(), *this->balanced_group_tree_);
+                    if (!solved.has_value() || !solved->converged) {
+                        update.all_converged = false;
+                    }
+                    if (!solved.has_value()) {
+                        continue;
+                    }
+                    for (const auto& [name, pressure] : solved->node_pressures) {
+                        result.node_pressures[name] = pressure;
+                        result.invalid_nodes.erase(name);
+                        group_tree_nodes.insert(name);
+                    }
+                    for (auto& alloc : solved->allocations) {
+                        this->group_tree_allocations_.push_back(std::move(alloc));
+                    }
+                    update.consistent = update.consistent && solved->consistent;
+                    for (const auto& [name, rates] : solved->well_rates) {
+                        update.well_rates[name] = rates;
                     }
                 }
             }
