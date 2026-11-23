@@ -20,6 +20,7 @@
 #include <config.h>
 #include <opm/simulators/wells/ProdGroupTreeBalancer.hpp>
 
+#include <opm/common/ErrorMacros.hpp>
 #include <opm/common/OpmLog/OpmLog.hpp>
 #include <opm/common/TimingMacros.hpp>
 
@@ -50,6 +51,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -536,10 +538,12 @@ void propagateGuideRatesAndMode(Tree<Scalar>& tree,
         node.groupTargetFallback.guideRate = getGuideRateForMode(
             nodeName, node.initialRates, node.preferredMode, guideRate);
 
-        // If the preferred-phase guide rate is zero the node cannot participate
-        // in guide-rate balancing (would make the problem infeasible); exclude it.
-        if (node.groupTargetFallback.guideRate <= Scalar(0)) {
-            node.availableForGroupControl = false;
+        // A node that is not under group control by the schedule, or has no
+        // ancestor with a limit to take a share of, is on its own limits.
+        // (Availability itself is the schedule's: it is not changed here, see
+        // checkGuideRates() for an available well without a guide rate.)
+        if ((!node.availableForGroupControl || !node.hasLimitedAncestor)
+            && node.groupTargetFallback.guideRate <= Scalar(0)) {
             node.modeCategory = ProdNodeModeCategory::Individual;
             if (!node.Limits.empty()) {
                 node.mode = node.Limits.begin()->first;
@@ -552,6 +556,53 @@ void propagateGuideRatesAndMode(Tree<Scalar>& tree,
         propagateGuideRatesAndMode(tree, guideRate, childName,
                                    node.mode, node.preferredMode,
                                    node.hasLimitedAncestor || !node.Limits.empty());
+    }
+}
+
+/// A node available for group control (by the schedule) under a limit takes
+/// its share by its guide rate in the preferred mode. A well without one would
+/// get nothing:
+///  - producing none of the preferred phase, it cannot contribute to the
+///    target it is made available for: taken as a user error, so throw. Not a
+///    std::runtime_error, which would only chop the timestep.
+///  - otherwise its guide rate is wrong: warn.
+/// A group without one has no well below it with a guide rate.
+template<class Scalar>
+void checkGuideRates(const Tree<Scalar>& tree, const bool report, DeferredLogger& logger)
+{
+    for (const auto& [name, node] : tree) {
+        if (!node.hasGuideRate || !node.availableForGroupControl || !node.hasLimitedAncestor
+            || node.isSatellite
+            || productionCModeToGuideTarget(node.preferredMode) == GuideRateModel::Target::NONE
+            || node.groupTargetFallback.guideRate > Scalar(0)) {
+            continue;
+        }
+        const auto modeName = Group::ProductionCMode2String(node.preferredMode);
+        if (node.type != ProdNodeType::Well) {
+            if (report) {
+                logger.debug("ProdGroupTreeBalancer",
+                    fmt::format("Balancer: group {} is available for group control but has no guide "
+                                "rate for {}", name, modeName));
+            }
+            continue;
+        }
+        const Scalar total = -std::accumulate(node.initialRates.begin(), node.initialRates.end(), Scalar(0));
+        const Scalar preferred = -projectOnMode(node.initialRates, groupModeToWellMode(node.preferredMode),
+                                                node.resvCoeff);
+        if (total > Scalar(0) && preferred <= Scalar(0)) {
+            OPM_THROW(std::logic_error,
+                      fmt::format("Well {} is available for group control and under a group limit with "
+                                  "preferred mode {}, but produces none of it. Make it unavailable for "
+                                  "group control (WGRUPCON) or change the group's control mode.",
+                                  name, modeName));
+        }
+        if (report) {
+            logger.warning("GROUP_TREE_ZERO_GUIDE_RATE",
+                fmt::format("Balancer: well {} is available for group control and {}, but its guide "
+                            "rate for {} is zero: it gets no share of its group's target.", name,
+                            preferred > Scalar(0) ? "produces the preferred phase" : "has no rates yet",
+                            modeName));
+        }
     }
 }
 
@@ -1756,7 +1807,10 @@ void setTargets(Tree<Scalar>& tree, const std::string& topName)
         const auto& c = tree.at(cName);
         const bool isGrup     = (c.modeCategory == ProdNodeModeCategory::Group);
         const bool isFallback = anyFallback && c.useFallback;
-        const Scalar gr = isFallback ? Scalar(0) : c.groupTarget.guideRate;
+        // A node not available for group control has no share, but its rate
+        // still comes off the budget of those that do.
+        const bool available = c.availableForGroupControl;
+        const Scalar gr = (isFallback || !available) ? Scalar(0) : c.groupTarget.guideRate;
 
         guideSum += gr;
         if (isGrup) {
@@ -1767,7 +1821,7 @@ void setTargets(Tree<Scalar>& tree, const std::string& topName)
             targetSum += c.efficiencyFactor * projectOnMode(c.rates, mode, c.resvCoeff);
         }
 
-        if (!modeIsPref) {
+        if (!modeIsPref && available) {
             guideSumFallback += c.groupTargetFallback.guideRate;
         }
     }
@@ -1779,6 +1833,16 @@ void setTargets(Tree<Scalar>& tree, const std::string& topName)
         if (tree.count(cName) == 0) continue;
         auto& c = tree.at(cName);
         if (c.isSatellite) continue; // skip satellites
+        // Not available for group control: no group target, neither to be
+        // controlled by nor to check against.
+        if (!c.availableForGroupControl) {
+            c.groupTarget.groupName = groupName;
+            c.groupTarget.ctrlMode  = Group::ProductionCMode::NONE;
+            c.groupTarget.value     = std::numeric_limits<Scalar>::max();
+            c.groupTargetFallback.ctrlMode = Group::ProductionCMode::NONE;
+            setTargets(tree, cName);
+            continue;
+        }
         const bool isGrup     = (c.modeCategory == ProdNodeModeCategory::Group);
         const bool isFallback = anyFallback && c.useFallback;
         const Scalar gr = isFallback ? Scalar(0) : c.groupTarget.guideRate;
@@ -2268,6 +2332,7 @@ BalancedTree<Scalar> balanceGroupTree(BlackoilWellModelGeneric<Scalar, IndexTrai
     OPM_TIMEFUNCTION();
 
     auto tree = buildTree(wellModel, summaryState, reportStep, limits, rateOverride);
+    checkGuideRates(tree, wellModel.comm().rank() == 0, logger);
 
     const bool success = runBalancingAlgorithm(wellModel.guideRate(), wellModel.comm().rank(),
                                                tree, tol, logger);
