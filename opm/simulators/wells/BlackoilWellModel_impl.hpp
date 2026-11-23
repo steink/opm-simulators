@@ -2007,12 +2007,7 @@ namespace Opm {
                 stopped_before_a3.insert(well->name());
             }
         }
-        OPM_BEGIN_PARALLEL_TRY_CATCH();
-        prepareWellsBeforeAssembling(dt);
-        OPM_END_PARALLEL_TRY_CATCH_LOG(deferred_logger,
-                                       "updateGroupTreeNetworkIteration_() failed: ",
-                                       this->terminal_output_, grid().comm());
-        this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
+        this->prepareProducersThenInjectors_(reportStepIdx, dt, deferred_logger);
 
         // How far the IPRs B used are off at the operating point the wells
         // reached: above tolerance, B's answer rests on a stale linearisation
@@ -2071,6 +2066,29 @@ namespace Opm {
         const bool more_network_update = this->network_.active() && !confirmed
             && (network_imbalance > tolerance || ipr_mismatch > param_.group_tree_ipr_tolerance_);
         return {well_group_control_changed, more_network_update, network_imbalance};
+    }
+
+    template<typename TypeTag>
+    void
+    BlackoilWellModel<TypeTag>::
+    prepareProducersThenInjectors_(const int reportStepIdx,
+                                   const double dt,
+                                   DeferredLogger& deferred_logger)
+    {
+        for (const bool injectors : {false, true}) {
+            OPM_BEGIN_PARALLEL_TRY_CATCH();
+            for (auto& well : well_container_) {
+                if (well->isInjector() == injectors) {
+                    well->prepareWellBeforeAssembling(
+                        simulator_, dt, this->groupStateHelper(), this->wellState()
+                    );
+                }
+            }
+            OPM_END_PARALLEL_TRY_CATCH_LOG(deferred_logger,
+                                           "prepareProducersThenInjectors_() failed: ",
+                                           this->terminal_output_, grid().comm());
+            this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
+        }
     }
 
     template<typename TypeTag>

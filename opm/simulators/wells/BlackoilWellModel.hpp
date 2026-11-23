@@ -808,6 +808,15 @@ template<class Scalar> class WellContributions;
 
             void prepareWellsBeforeAssembling(const double dt);
 
+            /// The group-tree round's well solves at the committed constraints,
+            /// producers first. With the reservoir frozen production feeds
+            /// injection (VREP / REIN) one way, so the group data, and with it the
+            /// injectors' targets, is updated from the producers' solves before the
+            /// injectors are solved. Updated once more at the end.
+            void prepareProducersThenInjectors_(const int reportStepIdx,
+                                                const double dt,
+                                                DeferredLogger& deferred_logger);
+
             void extractLegacyCellPvtRegionIndex_();
 
             void extractLegacyDepth_();
