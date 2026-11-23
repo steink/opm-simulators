@@ -1187,14 +1187,15 @@ namespace Opm
         ws.stopped_ipr_bhp = Scalar{0};
         std::fill(ws.stopped_composition.begin(), ws.stopped_composition.end(), Scalar{0});
 
-        // Only meaningful for a producer that is stopped (still part of the
-        // system, unlike shut): persistently (ws.status) or, far more often,
-        // dynamically by the well model (wellIsStopped()) --
-        // calculateMinimumBhpFromThp() (called via estimateOperableBhp()
-        // below) also only supports producers. Or open but without any rate
-        // yet (awaitsFlow()): reopened after a stop, not yet flowing.
-        if (!this->isProducer() || ws.status == WellStatus::SHUT
-            || (ws.status != WellStatus::STOP && !this->wellIsStopped() && !this->awaitsFlow(ws))) {
+        // Only meaningful for a producer the well model has stopped in this
+        // timestep (wellIsStopped()) -- calculateMinimumBhpFromThp() (called
+        // via estimateOperableBhp() below) also only supports producers. Or
+        // open but without any rate yet (awaitsFlow()): reopened after a stop,
+        // not yet flowing. A well that entered the timestep stopped or shut
+        // (ws.status: by the schedule, or closed at the end of an earlier
+        // timestep) stays so until a well test or a schedule event.
+        if (!this->isProducer() || ws.status != WellStatus::OPEN
+            || (!this->wellIsStopped() && !this->awaitsFlow(ws))) {
             return;
         }
         // Its initial solve failed: no IPR to offer for the rest of the step.

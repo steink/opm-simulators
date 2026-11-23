@@ -572,16 +572,15 @@ namespace Opm {
                 const bool dyn_status_change = this->wellState().well(well->name()).status
                         != this->prevWellState().well(well->name()).status;
 
-                // A well whose initial solve failed numerically at the previous
-                // step still has no valid solution: try again.
-                const bool retry = group_tree_mode
-                    && group_tree_initial_solve_failures_.count(well->name()) > 0;
-
-                if (event || dyn_status_change || slave_needs_well_solution || retry) {
+                if (event || dyn_status_change || slave_needs_well_solution) {
                     // Group-tree workflow: a producer without a valid previous
                     // solution gets the initial solve of
-                    // timestep_initialization.md, 6.2, instead.
-                    if (group_tree_mode && well->isProducer() && well->wellEcl().predictionMode()) {
+                    // timestep_initialization.md, 6.2, instead. Not a well that
+                    // enters the timestep stopped (closed at the end of the
+                    // previous one, which is a status change too, or by the
+                    // schedule): the initial solve would open it.
+                    if (group_tree_mode && well->isProducer() && well->wellEcl().predictionMode()
+                        && !well->wellIsStopped()) {
                         try {
                             well->scaleSegmentRatesAndPressure(this->wellState());
                             well->calculateExplicitQuantities(simulator_, this->groupStateHelper());
@@ -604,7 +603,7 @@ namespace Opm {
                                 group_tree_initial_solve_failed_.insert(well->name());
                                 local_deferredLogger.warning("WELL_INITIAL_SOLVE_FAILED",
                                     "Initial solve of well " + well->name() + " did not converge; "
-                                    "the well is stopped for this timestep");
+                                    "the well is stopped for this timestep and closed at its end");
                             } else {
                                 local_deferredLogger.info("Well " + well->name() + " cannot flow at "
                                     "its limits at the start of this timestep; it is stopped");
@@ -615,7 +614,7 @@ namespace Opm {
                             group_tree_initial_solve_failed_.insert(well->name());
                             local_deferredLogger.warning("WELL_INITIAL_SOLVE_FAILED",
                                 "Initial solve of well " + well->name() + " failed: " + e.what()
-                                + "; the well is stopped for this timestep");
+                                + "; the well is stopped for this timestep and closed at its end");
                         }
                         continue;
                     }
@@ -930,7 +929,6 @@ namespace Opm {
         const double closure_time = simulationTime + dt;
 
         updateWellTestState(closure_time, this->wellTestState());
-        this->updateInitialSolveFailures_(closure_time, local_deferredLogger);
 
         // check group sales limits at the end of the timestep
         const Group& fieldGroup = this->schedule_.getGroup("FIELD", reportStepIdx);
@@ -2453,47 +2451,25 @@ namespace Opm {
     }
 
     template<typename TypeTag>
-    void
+    std::unordered_set<std::string>
     BlackoilWellModel<TypeTag>::
-    updateInitialSolveFailures_(const double simulation_time,
-                                DeferredLogger& deferred_logger)
+    globalInitialSolveFailures_() const
     {
-        // Globally consistent: which wells failed numerically this step, and
-        // which were solved, so that every rank keeps the same counts and
-        // reaches forceShutWellByName() (collective) for the same wells.
         const auto& names = this->schedule().wellNames(simulator_.episodeIndex());
         std::vector<int> failed(names.size(), 0);
-        std::vector<int> solved(names.size(), 0);
         for (std::size_t i = 0; i < names.size(); ++i) {
             failed[i] = group_tree_initial_solve_failed_.count(names[i]) > 0;
-            solved[i] = group_tree_initially_solved_.count(names[i]) > 0;
         }
-        const auto& comm = grid().comm();
         if (!names.empty()) {
-            comm.max(failed.data(), static_cast<int>(failed.size()));
-            comm.max(solved.data(), static_cast<int>(solved.size()));
+            grid().comm().max(failed.data(), static_cast<int>(failed.size()));
         }
+        std::unordered_set<std::string> result;
         for (std::size_t i = 0; i < names.size(); ++i) {
-            if (solved[i]) {
-                group_tree_initial_solve_failures_.erase(names[i]);
-            }
-            if (!failed[i]) {
-                continue;
-            }
-            const int count = ++group_tree_initial_solve_failures_[names[i]];
-            if (count < param_.group_tree_max_initial_solve_failures_) {
-                continue;
-            }
-            group_tree_initial_solve_failures_.erase(names[i]);
-            if (!param_.shut_unsolvable_wells_) {
-                continue;
-            }
-            if (this->forceShutWellByName(names[i], simulation_time, /*dont_shut_grup_wells=*/false)) {
-                deferred_logger.warning("WELL_INITIAL_SOLVE_FAILED",
-                    fmt::format("Initial solve of well {} did not converge at {} consecutive "
-                                "timesteps; the well is shut", names[i], count));
+            if (failed[i]) {
+                result.insert(names[i]);
             }
         }
+        return result;
     }
 
     template<typename TypeTag>
@@ -3042,24 +3018,42 @@ namespace Opm {
         OPM_TIMEFUNCTION();
         auto logger_guard = this->groupStateHelper().pushLogger();
         auto& local_deferredLogger = this->groupStateHelper().deferredLogger();
+        // With the group-tree workflow a well that ends the timestep stopped
+        // is closed, so that none enters the next one stopped: such a well has
+        // no potential and so no guide rate, and is only to be opened again by
+        // a well test or a schedule event. That includes a well stopped
+        // because it could not be solved.
+        const bool group_tree_mode = this->groupTreeModeActive_(simulator_.episodeIndex());
+        const auto failed_initial_solves = group_tree_mode
+            ? this->globalInitialSolveFailures_() : std::unordered_set<std::string>{};
+        using StopReason = typename WellInterface<TypeTag>::StopReason;
         for (const auto& well : well_container_) {
             const auto& wname = well->name();
-            // A numerical failure of the initial solve is not a reason to
-            // close the well: it is retried at the next timestep.
-            if (group_tree_initial_solve_failed_.count(wname) > 0) {
-                continue;
-            }
             const auto wasClosed = wellTestState.well_is_closed(wname);
             const bool under_zero_target =
                 well->wellUnderZeroGroupRateTarget(this->groupStateHelper());
+            const bool failed_initial_solve = failed_initial_solves.count(wname) > 0;
+            const bool unsolvable = failed_initial_solve
+                || (group_tree_mode && well->wellIsStopped()
+                    && well->stopReason() == StopReason::Numerical);
             // Accepting the timestep accepts that a well stopped cleanly
             // during it (it cannot flow at its constraints) is still stopped:
             // close it, without re-checking its operability.
-            if (param_.close_stopped_wells_ && well->stoppedCleanly() && !under_zero_target
+            const bool close_stopped = (param_.close_stopped_wells_ || group_tree_mode)
+                && well->stoppedCleanly();
+            if ((close_stopped || unsolvable) && !under_zero_target
                 && this->wellState().well(wname).status == WellStatus::OPEN) {
                 local_deferredLogger.debug(fmt::format("Well {} is stopped at the end of the timestep "
                                                        "(reason: {}); closing it",
                                                        wname, well->stopReasonToString(well->stopReason())));
+                if (unsolvable && !wasClosed && well->parallelWellInfo().isOwner()) {
+                    local_deferredLogger.warning("WELL_CLOSED_UNSOLVABLE",
+                        fmt::format("Well {} is closed at the end of the timestep because {} did not "
+                                    "converge. This says nothing about whether it can flow, and needs "
+                                    "separate debugging.", wname,
+                                    failed_initial_solve ? "its initial solve at the start of the timestep"
+                                                         : "its own solve"));
+                }
                 well->closeStoppedWellPhysically(simulationTime, wellTestState, local_deferredLogger);
             } else {
                 well->checkWellOperability(simulator_,

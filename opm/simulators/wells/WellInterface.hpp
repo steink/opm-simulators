@@ -484,8 +484,8 @@ public:
         return number_of_well_reopenings_ + this_reopening < this->param_.max_well_status_switch_;
     }
 
-    /// A flowing IPR for a stopped producer (persistently, Well::Status::STOP,
-    /// or dynamically, wellIsStopped(); not shut), whose real implicit_ipr_a/b
+    /// A flowing IPR for a producer stopped in this timestep (wellIsStopped(),
+    /// with its well state still open), whose real implicit_ipr_a/b
     /// -- linearised at its zero-rate state -- is not a usable reference. With
     /// a tubing table: the IPR at the well's maximum flowing THP
     /// (computeAnchor(), started from a solve at the THP limit, i.e. the node

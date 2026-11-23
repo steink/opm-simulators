@@ -672,18 +672,12 @@ template<class Scalar> class WellContributions;
 
             /// Producers whose initial solve did not converge (numerical
             /// failure) in this timestep's beginTimeStep(): held stopped for the
-            /// step, kept out of the well-test state, retried next step.
+            /// step and closed at its end.
             std::unordered_set<std::string> group_tree_initial_solve_failed_;
 
-            /// Consecutive timesteps each well's initial solve has failed
-            /// numerically (globally consistent); at
-            /// --group-tree-max-initial-solve-failures the well is shut.
-            std::unordered_map<std::string, int> group_tree_initial_solve_failures_;
-
-            /// End of a timestep: count the numerical initial-solve failures and
-            /// shut wells that have reached the limit.
-            void updateInitialSolveFailures_(const double simulation_time,
-                                             DeferredLogger& deferred_logger);
+            /// group_tree_initial_solve_failed_ of all ranks together, so that
+            /// every rank closes the same wells. Collective.
+            std::unordered_set<std::string> globalInitialSolveFailures_() const;
 
             /// Set by assemble() while prepareTimeStep() has just solved every
             /// well at this reservoir state: the first round of the group-tree
