@@ -1204,6 +1204,14 @@ namespace Opm
 
         const auto& summary_state = simulator.vanguard().summaryState();
         auto& deferred_logger = groupStateHelper.deferredLogger();
+        // Out of re-openings for this timestep: its next solve would stop it again.
+        if (this->param_.group_tree_count_network_reopens_ && !this->networkMayReopen()) {
+            deferred_logger.debug(fmt::format("Stopped well {}: no trial IPR, re-open limit reached "
+                                              "({} re-openings, limit {})",
+                                              this->name(), number_of_well_reopenings_,
+                                              this->param_.max_well_status_switch_));
+            return;
+        }
         const Scalar thp_limit = this->getTHPConstraint(summary_state);
 
         // With a tubing table: the well's maximum flowing THP, refined from a
@@ -2149,6 +2157,7 @@ namespace Opm
         OPM_TIMEFUNCTION();
         auto& deferred_logger = groupStateHelper.deferredLogger();
         const bool old_well_operable = this->operability_status_.isOperableAndSolvable();
+        const bool reopened_by_network = std::exchange(reopened_by_network_, false);
 
         // A stop the group-tree workflow committed: keep it for the rest of this
         // global iteration, same treatment as a well kept stopped for too many
@@ -2215,7 +2224,11 @@ namespace Opm
                     this->operability_status_.resetOperability();
                     this->openWell();
                     deferred_logger.debug("    " + this->name() + " is re-opened after being stopped during local solve");
-                    number_of_well_reopenings_++;
+                    // The network's reopen just before is the same re-opening,
+                    // already counted (countNetworkReopening()).
+                    if (!reopened_by_network) {
+                        number_of_well_reopenings_++;
+                    }
                 }
             } else {
                 // unsolvable wells are treated as not operable and will not be solved for in this iteration.

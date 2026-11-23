@@ -134,6 +134,7 @@ BlackoilModelParameters<Scalar>::BlackoilModelParameters()
     group_tree_ipr_tolerance_ = Parameters::Get<Parameters::GroupTreeIprTolerance<Scalar>>();
     group_tree_confirm_round_ = Parameters::Get<Parameters::GroupTreeConfirmRound>();
     group_tree_hold_rejected_reopens_ = Parameters::Get<Parameters::GroupTreeHoldRejectedReopens>();
+    group_tree_count_network_reopens_ = Parameters::Get<Parameters::GroupTreeCountNetworkReopens>();
     group_tree_stop_hold_ = Parameters::Get<Parameters::GroupTreeStopHold>();
     log_well_anchors_ = Parameters::Get<Parameters::LogWellAnchors>();
     group_tree_initialization_ = Parameters::Get<Parameters::GroupTreeInitialization>();
@@ -378,6 +379,12 @@ void BlackoilModelParameters<Scalar>::registerParameters()
          "group-tree network: reopened by the network earlier in the timestep, then stopped "
          "again by its own solve or operability check. The network then no longer offers it "
          "for reopening in that timestep, and its own solves keep it stopped");
+    Parameters::Register<Parameters::GroupTreeCountNetworkReopens>
+        ("Count a reopen of a stopped well by the group-tree network against "
+         "--max-well-status-switch-for-wells, like the well model's own reopens. The network "
+         "is offered no well whose reopen would reach the limit, as the well's next solve "
+         "would stop it again. If that solve stops a well the network has just reopened and "
+         "the well model reopens it, that is the same reopen and is not counted twice");
     Parameters::Register<Parameters::GroupTreeStopHold>
         ("How long a well stop decided by the group-tree network solve is held in the wells' "
          "own solves before they may reopen it: 'iteration' (one global iteration), "

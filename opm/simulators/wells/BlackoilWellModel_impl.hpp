@@ -1942,13 +1942,33 @@ namespace Opm {
         // check does not overrule it -- and every well it reopens is checked
         // in A3 (groupTreeIprMismatch_()).
         std::unordered_set<std::string> stopped_before;
+        std::unordered_set<std::string> status_stopped_before;
         for (const auto& well : well_container_) {
+            if (well->wellIsStopped()) {
+                status_stopped_before.insert(well->name());
+            }
             if (well->wellIsStopped() || well->awaitsFlow(this->wellState().well(well->indexOfWell()))) {
                 stopped_before.insert(well->name());
             }
         }
         const auto tree = this->settleGroupTree_(reportStepIdx, active_networks,
                                                  /*offer_reopen_candidates=*/true, deferred_logger);
+        // A stopped well B reopened is a re-opening like the well model's own;
+        // an open one without rate (awaitsFlow()) was open already.
+        if (param_.group_tree_count_network_reopens_) {
+            for (const auto& well : well_container_) {
+                if (well->wellIsStopped() || status_stopped_before.count(well->name()) == 0) {
+                    continue;
+                }
+                well->countNetworkReopening();
+                if (well->parallelWellInfo().isOwner()) {
+                    deferred_logger.debug(fmt::format("GroupTreeWorkflow: well {} reopened by the network: "
+                                                      "re-opening {} in this timestep (limit {})",
+                                                      well->name(), well->numberOfWellReopenings(),
+                                                      param_.max_well_status_switch_));
+                }
+            }
+        }
         group_tree_reopened_.clear();
         for (const auto& well : well_container_) {
             if (!this->balancerOwnsProductionControl_(*well)) {

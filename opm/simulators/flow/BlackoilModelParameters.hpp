@@ -180,6 +180,7 @@ template<class Scalar>
 struct GroupTreeIprTolerance { static constexpr Scalar value = 1e-2; };
 struct GroupTreeConfirmRound { static constexpr bool value = true; };
 struct GroupTreeHoldRejectedReopens { static constexpr bool value = true; };
+struct GroupTreeCountNetworkReopens { static constexpr bool value = true; };
 struct GroupTreeStopHold { static constexpr auto value = "iteration"; };
 struct LogWellAnchors { static constexpr bool value = false; };
 struct GroupTreeInitialization { static constexpr bool value = true; };
@@ -423,6 +424,12 @@ public:
     /// a reopen by the group-tree network: reopened by the network earlier
     /// in the timestep, then stopped again by anything but the network.
     bool group_tree_hold_rejected_reopens_;
+
+    /// Count a reopen by the group-tree network against
+    /// --max-well-status-switch-for-wells, like the well model's own
+    /// reopens, and offer the network no well whose reopen would reach the
+    /// limit.
+    bool group_tree_count_network_reopens_;
 
     /// How long a stop the group-tree workflow's network solve decided is held
     /// in the wells' own solves: "iteration" (one global iteration),

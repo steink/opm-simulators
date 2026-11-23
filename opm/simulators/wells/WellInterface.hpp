@@ -460,6 +460,30 @@ public:
                                    const GroupStateHelperType& groupStateHelper,
                                    WellStateType& well_state) = 0;
 
+    /// The group-tree network has reopened this stopped well: a re-opening
+    /// against --max-well-status-switch-for-wells, like the well model's own.
+    /// If the well's next solve stops it again and the well model reopens it,
+    /// that is the same re-opening and is not counted again.
+    void countNetworkReopening()
+    {
+        ++number_of_well_reopenings_;
+        reopened_by_network_ = true;
+    }
+
+    int numberOfWellReopenings() const { return number_of_well_reopenings_; }
+
+    /// Whether the group-tree network may still reopen the well in this
+    /// timestep. Reopening a stopped well counts as a re-opening, and one that
+    /// reaches --max-well-status-switch-for-wells is undone by the well's next
+    /// solve (prepareWellBeforeAssembling()). An open well without any rate
+    /// (awaitsFlow()) is open already, so letting it flow is no new
+    /// re-opening.
+    bool networkMayReopen() const
+    {
+        const int this_reopening = this->wellIsStopped() ? 1 : 0;
+        return number_of_well_reopenings_ + this_reopening < this->param_.max_well_status_switch_;
+    }
+
     /// A flowing IPR for a stopped producer (persistently, Well::Status::STOP,
     /// or dynamically, wellIsStopped(); not shut), whose real implicit_ipr_a/b
     /// -- linearised at its zero-rate state -- is not a usable reference. With
@@ -620,6 +644,9 @@ protected:
     bool changed_to_stopped_this_step_ = false;
     bool thp_update_iterations = false;
     int number_of_well_reopenings_{0};
+    // Reopened by the group-tree network since the well's last solve
+    // (countNetworkReopening()).
+    bool reopened_by_network_ = false;
 
     Scalar wpolymer() const;
     Scalar wfoam() const;
