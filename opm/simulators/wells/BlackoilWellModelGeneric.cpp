@@ -1690,6 +1690,21 @@ updateAndCommunicateGroupData(const int reportStepIdx,
             // them here with the standard calculator would silently replace them.
             if (this->balancerOwnsProduction() && well->isProducer()
                 && well->wellEcl().predictionMode()) {
+                // A producer on GRUP without a group target cannot be solved
+                // under group control, and the end-of-step update of the
+                // groups' control modes rejects it. The balancer leaves one so:
+                // a stopped well is not in its tree and keeps its mode, and a
+                // well's own solve can switch to GRUP on the standard group
+                // check. As below, put it under BHP control; its next solve
+                // switches it as needed.
+                auto& ws = this->wellState().well(well->indexOfWell());
+                if (ws.production_cmode == Well::ProducerCMode::GRUP && !ws.group_target.has_value()) {
+                    group_state_helper.deferredLogger().debug(
+                        fmt::format("Well {} is under GRUP control without a group target from the "
+                                    "group-tree balancer. Switching the well to under BHP control.",
+                                    well->name()));
+                    ws.production_cmode = Well::ProducerCMode::BHP;
+                }
                 continue;
             }
             auto& ws = this->wellState().well(well->indexOfWell());
