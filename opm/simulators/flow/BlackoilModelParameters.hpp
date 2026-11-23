@@ -179,6 +179,7 @@ struct GroupTreeBalancerTolerance { static constexpr Scalar value = 1e-4; };
 template<class Scalar>
 struct GroupTreeIprTolerance { static constexpr Scalar value = 1e-2; };
 struct GroupTreeConfirmRound { static constexpr bool value = true; };
+struct GroupTreeHoldRejectedReopens { static constexpr bool value = true; };
 struct GroupTreeStopHold { static constexpr auto value = "iteration"; };
 struct LogWellAnchors { static constexpr bool value = false; };
 struct GroupTreeInitialization { static constexpr bool value = true; };
@@ -417,6 +418,11 @@ public:
     /// landing where the network put them (within group_tree_ipr_tolerance_),
     /// rather than on a further round's node pressure change.
     bool group_tree_confirm_round_;
+
+    /// Hold a well stopped for the rest of the timestep once it has rejected
+    /// a reopen by the group-tree network: reopened by the network earlier
+    /// in the timestep, then stopped again by anything but the network.
+    bool group_tree_hold_rejected_reopens_;
 
     /// How long a stop the group-tree workflow's network solve decided is held
     /// in the wells' own solves: "iteration" (one global iteration),

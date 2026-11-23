@@ -753,6 +753,16 @@ template<class Scalar> class WellContributions;
             /// Local producers the last B reopened (see updateGroupTreeNetworkIteration_()).
             std::unordered_set<std::string> group_tree_reopened_;
 
+            /// Local producers any B reopened in this timestep attempt
+            /// (cleared in beginTimeStep()), see holdRejectedReopens_().
+            std::unordered_set<std::string> group_tree_reopened_in_step_;
+
+            /// Hold stopped for the rest of the timestep every well in
+            /// group_tree_reopened_in_step_ that is stopped again, other than
+            /// by the network: it rejected the network's reopen, and offered
+            /// again it would be reopened and stopped every round.
+            void holdRejectedReopens_(DeferredLogger& deferred_logger);
+
             /// Update rank's notion of intersecting wells and their
             /// associate solution variables.
             ///

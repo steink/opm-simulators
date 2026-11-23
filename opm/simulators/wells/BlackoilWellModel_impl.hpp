@@ -414,6 +414,8 @@ namespace Opm {
 
             // create the well container
             createWellContainer(reportStepIdx);
+            // New well objects, so no well holds a rejected reopen any more.
+            group_tree_reopened_in_step_.clear();
 
             // The deck has now been applied for this time step.  Its
             // connection changes are events; its well status changes are not.
@@ -1925,6 +1927,11 @@ namespace Opm {
                                            this->terminal_output_, grid().comm());
             this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
         }
+        // Before the trial IPRs are refreshed: a held well gets none, so B
+        // does not offer it for reopening.
+        if (param_.group_tree_hold_rejected_reopens_) {
+            this->holdRejectedReopens_(deferred_logger);
+        }
         this->network_.refreshWellNetworkData(dt, details::DomainScope::Production);
         this->snapshotGroupTreeIprs_();
 
@@ -1953,6 +1960,7 @@ namespace Opm {
                 // Reopened by B: its IPR for the A3 check is the trial IPR
                 // the network solve used (now in implicit_ipr_a/b).
                 group_tree_reopened_.insert(well->name());
+                group_tree_reopened_in_step_.insert(well->name());
                 const auto& ws = this->wellState().well(well->indexOfWell());
                 group_tree_ipr_snapshot_[well->name()] = {ws.implicit_ipr_a, ws.implicit_ipr_b};
             }
@@ -2092,6 +2100,36 @@ namespace Opm {
             worst = std::max(worst, well_worst);
         }
         return grid().comm().max(worst);
+    }
+
+    template<typename TypeTag>
+    void
+    BlackoilWellModel<TypeTag>::
+    holdRejectedReopens_(DeferredLogger& deferred_logger)
+    {
+        // A well stopped by the network itself (StopReason::Network) is the
+        // network changing its mind, not a rejection; it stays a candidate.
+        // Any other stop of a well the network reopened in this timestep --
+        // its own solve finding no flow, its operability check, a failed
+        // local solve, the re-open limit -- contradicts the network's reopen
+        // test. Offered again, the well would be reopened and stopped every
+        // round and every Newton iteration within the balancing window.
+        using StopReason = typename WellInterface<TypeTag>::StopReason;
+        for (const auto& well : well_container_) {
+            if (!well->wellIsStopped() || well->isHeldStoppedForTimestep()
+                || well->stopReason() == StopReason::Network
+                || group_tree_reopened_in_step_.count(well->name()) == 0) {
+                continue;
+            }
+            well->holdStoppedForTimestep();
+            if (well->parallelWellInfo().isOwner()) {
+                deferred_logger.debug(fmt::format("GroupTreeWorkflow: well {} held stopped for the "
+                                                  "rest of the timestep: reopened by the network, "
+                                                  "stopped again ({})", well->name(),
+                                                  WellInterface<TypeTag>::stopReasonToString(
+                                                      well->stopReason())));
+            }
+        }
     }
 
     template<typename TypeTag>
