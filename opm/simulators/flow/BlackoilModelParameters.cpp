@@ -135,6 +135,7 @@ BlackoilModelParameters<Scalar>::BlackoilModelParameters()
     group_tree_confirm_round_ = Parameters::Get<Parameters::GroupTreeConfirmRound>();
     group_tree_hold_rejected_reopens_ = Parameters::Get<Parameters::GroupTreeHoldRejectedReopens>();
     group_tree_count_network_reopens_ = Parameters::Get<Parameters::GroupTreeCountNetworkReopens>();
+    group_tree_anchor_cliff_composition_ = Parameters::Get<Parameters::GroupTreeAnchorCliffComposition>();
     group_tree_stop_hold_ = Parameters::Get<Parameters::GroupTreeStopHold>();
     log_well_anchors_ = Parameters::Get<Parameters::LogWellAnchors>();
     group_tree_initialization_ = Parameters::Get<Parameters::GroupTreeInitialization>();
@@ -384,6 +385,10 @@ void BlackoilModelParameters<Scalar>::registerParameters()
          "is offered no well whose reopen would reach the limit, as the well's next solve "
          "would stop it again. If that solve stops a well the network has just reopened and "
          "the well model reopens it, that is the same reopen and is not counted twice");
+    Parameters::Register<Parameters::GroupTreeAnchorCliffComposition>
+        ("Evaluate a well's maximum flowing THP with the composition at its touching point where "
+         "that is a lift cliff (at or above the tubing table's first FLO value), rather than with "
+         "the composition of the first flowing solve, which can be far from it");
     Parameters::Register<Parameters::GroupTreeStopHold>
         ("How long a well stop decided by the group-tree network solve is held in the wells' "
          "own solves before they may reopen it: 'iteration' (one global iteration), "

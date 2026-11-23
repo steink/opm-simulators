@@ -181,6 +181,7 @@ struct GroupTreeIprTolerance { static constexpr Scalar value = 1e-2; };
 struct GroupTreeConfirmRound { static constexpr bool value = true; };
 struct GroupTreeHoldRejectedReopens { static constexpr bool value = true; };
 struct GroupTreeCountNetworkReopens { static constexpr bool value = true; };
+struct GroupTreeAnchorCliffComposition { static constexpr bool value = true; };
 struct GroupTreeStopHold { static constexpr auto value = "iteration"; };
 struct LogWellAnchors { static constexpr bool value = false; };
 struct GroupTreeInitialization { static constexpr bool value = true; };
@@ -429,6 +430,11 @@ public:
     /// reopens, and offer the network no well whose reopen would reach the
     /// limit.
     bool group_tree_count_network_reopens_;
+
+    /// Judge a well's lift at its cliff (the touching point of its maximum
+    /// flowing THP) with the composition of the solve there, rather than that
+    /// of the anchor's first flowing solve.
+    bool group_tree_anchor_cliff_composition_;
 
     /// How long a stop the group-tree workflow's network solve decided is held
     /// in the wells' own solves: "iteration" (one global iteration),

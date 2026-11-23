@@ -1764,17 +1764,30 @@ namespace Opm
                     out.start_ipr_a = ws.implicit_ipr_a;
                     out.start_ipr_b = ws.implicit_ipr_b;
                 }
-                // The lift margin is evaluated with one composition per anchor:
-                // that of its first flowing solve. Before it there are no
-                // rates and the explicit fractions are all there is (the start
-                // bhp); after it they would only add a lag (they are the rates
-                // at the start of the timestep, or when the well last flowed).
-                // Not each round's own: rounds move towards the touching point,
-                // near shut-in for a well without a lift cliff, where the
-                // composition degenerates to that of its last producing layer.
+                // The composition the lift margin is evaluated with. Before the
+                // first flowing solve there are no rates and the explicit
+                // fractions are all there is (the start bhp); after it they
+                // would only add a lag (they are the rates at the start of the
+                // timestep, or when the well last flowed). So from then on that
+                // of a flowing solve:
+                // - Where the touching point of the previous round is a lift
+                //   cliff, at or above the table's first FLO value, this
+                //   round's solve is there: its own. The first solve can be far
+                //   from it, with a quite different composition.
+                // - Otherwise the first solve's. The rounds then move towards
+                //   shut-in, where the composition degenerates to that of the
+                //   last producing layer.
                 // Below the table's first FLO value the lookup still falls back
                 // to the explicit fractions.
-                if (!lift_rates.has_value()) {
+                const Scalar flo_min = static_cast<Scalar>(table.getFloAxis().front());
+                auto own_rates = ws.surface_rates;
+                this->adaptRatesForVFP(own_rates);
+                const Scalar own_flo = -detail::getFlo(table, own_rates[IndexTraits::waterPhaseIdx],
+                                                       own_rates[IndexTraits::oilPhaseIdx],
+                                                       own_rates[IndexTraits::gasPhaseIdx]);
+                const bool at_cliff = this->param_.group_tree_anchor_cliff_composition_
+                    && found && out.flo >= flo_min && own_flo >= flo_min;
+                if (!lift_rates.has_value() || at_cliff) {
                     out.composition = ws.surface_rates;
                     auto first = ws.surface_rates;
                     this->adaptRatesForVFP(first);
@@ -1813,8 +1826,15 @@ namespace Opm
                 // flowing state can reach -- then a THP that no longer moves).
                 const Scalar touching = std::max(max_thp.bhp, bhp_limit);
                 const bool at_zero_rate = !(max_thp.flo > Scalar{0});
+                // At a lift cliff the rate has to be settled too, as the
+                // composition depends on it: for a steep IPR the bhp tolerance
+                // alone is a large rate.
+                const bool rate_settled = !this->param_.group_tree_anchor_cliff_composition_
+                    || max_thp.flo < flo_min
+                    || std::abs(own_flo - max_thp.flo) <= Scalar{0.05} * max_thp.flo
+                    || std::abs(touching - bhp) < Scalar{0.01} * bhp_tol;
                 if (max_thp.capped
-                    || (!at_zero_rate && std::abs(touching - bhp) < bhp_tol)
+                    || (!at_zero_rate && std::abs(touching - bhp) < bhp_tol && rate_settled)
                     || (at_zero_rate && std::abs(max_thp.thp - previous_thp) < thp_tol)) {
                     break;
                 }
