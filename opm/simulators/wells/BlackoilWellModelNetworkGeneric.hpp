@@ -310,6 +310,9 @@ public:
     /// differencing the residual.
     void useAnalyticJacobian(const bool on) { analytic_jacobian_ = on; }
     void useBranchFlattening(const bool on) { branch_flattening_ = on; }
+    void useNodeFractionBlend(const bool on) { node_fraction_blend_ = on; }
+    void useNodeFallbackFromWells(const bool on) { node_fallback_from_wells_ = on; }
+    void useEnvelopeFlattening(const bool on) { envelope_flattening_ = on; }
     void useNetworkLineSearch(const bool on) { network_line_search_ = on; }
     /// Per local well, the hydrostatic correction its tubing table needs;
     /// computed on the typed side, where the well's density lives.
@@ -485,6 +488,9 @@ protected:
     std::optional<ProdGroupTreeBalancer::Tree<Scalar>> balanced_group_tree_;
     bool analytic_jacobian_ = false;
     bool branch_flattening_ = true;   // group-tree solver: see GroupTreeSystem::setBranchFlattening()
+    bool node_fraction_blend_ = true;   // see GroupTreeSystem::setNodeFractionBlend()
+    bool node_fallback_from_wells_ = true;   // see GroupTreeSystem::setNodeFallbackFromWells()
+    bool envelope_flattening_ = true;   // see GroupTreeSystem::setFlattening()
     bool network_line_search_ = false;   // --group-tree-network-step=linesearch
     std::map<std::string, Scalar> well_vfp_dp_;
     /// Each production node's (WFR, GFR) at its last converged group-tree

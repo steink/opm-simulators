@@ -137,6 +137,15 @@ configureSolvers(DeferredLogger& deferred_logger)
     this->useGroupTreeSolver(solver_mode == "group-tree");
     this->useAnalyticJacobian(well_model_.param().network_analytic_jacobian_);
     this->useBranchFlattening(well_model_.param().group_tree_branch_flattening_);
+    this->useNodeFractionBlend(well_model_.param().group_tree_node_fraction_blend_);
+    this->useNodeFallbackFromWells(well_model_.param().group_tree_node_fallback_from_wells_);
+    const auto& flattening = well_model_.param().group_tree_flattening_;
+    if (flattening != "interval" && flattening != "envelope") {
+        OPM_DEFLOG_THROW(std::runtime_error,
+                         "Invalid value '" + flattening + "' for --group-tree-flattening; "
+                         "expected interval or envelope", deferred_logger);
+    }
+    this->useEnvelopeFlattening(flattening == "envelope");
     const auto& step = well_model_.param().group_tree_network_step_;
     if (step != "full" && step != "linesearch") {
         OPM_DEFLOG_THROW(std::runtime_error,

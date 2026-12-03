@@ -190,6 +190,9 @@ struct CloseStoppedWells { static constexpr bool value = false; };
 template<class Scalar>
 struct GroupTreeReopenThpMargin { static constexpr Scalar value = 0.0; };
 struct GroupTreeBranchFlattening { static constexpr bool value = true; };
+struct GroupTreeNodeFractionBlend { static constexpr bool value = true; };
+struct GroupTreeFlattening { static constexpr auto value = "envelope"; };
+struct GroupTreeNodeFallbackFromWells { static constexpr bool value = true; };
 struct GroupTreeNetworkStep { static constexpr auto value = "full"; };
 template<class Scalar>
 struct LocalToleranceScalingMb { static constexpr Scalar value = 1.0; };
@@ -470,6 +473,20 @@ public:
     /// Group-tree network solver: flatten branch tables so their pressure never
     /// falls with flow, and solve again with the real tables from that solution.
     bool group_tree_branch_flattening_;
+
+    /// Group-tree network solver: below a branch table's first FLO value, blend
+    /// the node's fallback fractions into those of its own flow instead of
+    /// switching to them there.
+    bool group_tree_node_fraction_blend_;
+
+    /// Group-tree network solver: take a node's fallback fractions from its
+    /// wells' present compositions rather than from its flow at the last
+    /// converged solve.
+    bool group_tree_node_fallback_from_wells_;
+
+    /// Group-tree network solver: how tubing curves and branch tables steeper
+    /// than their slope limit are flattened: "interval" or "envelope".
+    std::string group_tree_flattening_;
 
     /// Step control of the group-tree network Newton solve: "full" or
     /// "linesearch" (backtracking on the residual norm).

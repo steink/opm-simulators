@@ -59,6 +59,19 @@ using Sys = GroupTreeSystem<double>;
 // a line search from iteration 20 on.
 const NetworkSolve::Parameters<double> kParams{1e-2, 50, 20};
 
+// How the branch tables' fallback fractions (below their first FLO value) are
+// found and applied, and how curves are flattened: GroupTreeSystem's own
+// defaults (the stored fallback, switched to at the first FLO value; interval
+// flattening), or, with all three, what the simulator does by default
+// (--group-tree-node-fallback-from-wells, --group-tree-node-fraction-blend,
+// --group-tree-flattening=envelope).
+struct Options
+{
+    bool fallback_from_wells = false;
+    bool fraction_blend = false;
+    bool envelope = false;
+};
+
 // Not solved by the present solver. Take a system out when it converges.
 const std::set<std::string> kUnsolved{
     // No solution: their only sign change is a jump, of a flattened tubing curve
@@ -75,6 +88,23 @@ const std::set<std::string> kUnsolved{
     "stdw_jun20_c1h_candidate", "stdw_jun20_flowing_candidates",
     "novrep_jul07_candidate", "novrep_jul07", "novrep_jan07_e2h", "novrep_jan07_e1h_e2h",
     "novrep_jul07_two_candidates",
+};
+
+// Not solved with the fallback from the wells, blended: as kUnsolved, except
+// msw_may20_flat_candidate, whose branch's jump at its first FLO value is gone.
+const std::set<std::string> kUnsolvedFallbackBlend = [] {
+    auto out = kUnsolved;
+    out.erase("msw_may20_flat_candidate");
+    return out;
+}();
+
+// Not solved with these and the envelope as well, whose flattened curves are
+// continuous in THP.
+const std::set<std::string> kUnsolvedFallbackBlendEnvelope{
+    // A flowing state within the solver's tolerance of a solution only.
+    "msw_feb20_candidate",
+    // Many solutions, D-TPL without flow in all of them; random starts find some.
+    "norne_jan16",
 };
 
 struct Record
@@ -171,7 +201,7 @@ struct Built
     std::vector<double> start;
 };
 
-Built build(const Family& family, const Record& record)
+Built build(const Family& family, const Record& record, const Options& options)
 {
     Built b{Sys{family.props}, {}};
     std::vector<bool> flattened{false};
@@ -227,6 +257,9 @@ Built build(const Family& family, const Record& record)
             for (std::size_t i = 1; i < t.size(); ++i) { b.start.push_back(num(i)); }
         }
     }
+    b.system.setNodeFallbackFromWells(options.fallback_from_wells);
+    b.system.setNodeFractionBlend(options.fraction_blend);
+    b.system.setFlattening(options.envelope ? detail::Flattening::Envelope : detail::Flattening::Interval);
     b.system.finalize();
     for (std::size_t n = 1; n < flattened.size(); ++n) {
         b.system.setNodeFlattening(static_cast<int>(n), flattened[n]);
@@ -235,24 +268,34 @@ Built build(const Family& family, const Record& record)
     return b;
 }
 
-void check(const std::string& name)
+void check(const std::string& name, const Options& options, const std::set<std::string>& unsolved)
 {
     const Family family(name);
     BOOST_REQUIRE(!family.records.empty());
     for (const auto& record : family.records) {
-        auto b = build(family, record);
+        auto b = build(family, record, options);
         const auto result = NetworkSolve::solve(b.system, b.start, kParams, FullStep{});
         BOOST_TEST_MESSAGE(fmt::format("{:32s} {:4s}: {} in {:2d} iterations, residual {:.10g} (recorded {:.10g}), "
                                        "best {:.4g} (recorded {:.4g})", record.name, record.pass,
                                        result.converged ? "converged" : "failed   ", result.iterations,
                                        result.residual, record.residual, result.best_residual, record.best));
-        BOOST_CHECK_MESSAGE(result.converged || kUnsolved.count(record.name) > 0, record.name << " no longer converges");
-        BOOST_WARN_MESSAGE(!result.converged || kUnsolved.count(record.name) == 0,
-                           record.name << " now converges: take it out of kUnsolved");
+        BOOST_CHECK_MESSAGE(result.converged || unsolved.count(record.name) > 0, record.name << " no longer converges");
+        BOOST_WARN_MESSAGE(!result.converged || unsolved.count(record.name) == 0,
+                           record.name << " now converges: take it out of the unsolved list");
     }
 }
 
 } // namespace
 
-BOOST_AUTO_TEST_CASE(model5) { check("model5"); }
-BOOST_AUTO_TEST_CASE(norne) { check("norne"); }
+BOOST_AUTO_TEST_CASE(model5) { check("model5", Options{}, kUnsolved); }
+BOOST_AUTO_TEST_CASE(norne) { check("norne", Options{}, kUnsolved); }
+BOOST_AUTO_TEST_CASE(model5_fallback_blend) { check("model5", Options{true, true}, kUnsolvedFallbackBlend); }
+BOOST_AUTO_TEST_CASE(norne_fallback_blend) { check("norne", Options{true, true}, kUnsolvedFallbackBlend); }
+BOOST_AUTO_TEST_CASE(model5_fallback_blend_envelope)
+{
+    check("model5", Options{true, true, true}, kUnsolvedFallbackBlendEnvelope);
+}
+BOOST_AUTO_TEST_CASE(norne_fallback_blend_envelope)
+{
+    check("norne", Options{true, true, true}, kUnsolvedFallbackBlendEnvelope);
+}

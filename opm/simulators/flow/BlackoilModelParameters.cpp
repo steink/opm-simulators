@@ -143,6 +143,9 @@ BlackoilModelParameters<Scalar>::BlackoilModelParameters()
     close_stopped_wells_ = Parameters::Get<Parameters::CloseStoppedWells>();
     group_tree_reopen_thp_margin_ = Parameters::Get<Parameters::GroupTreeReopenThpMargin<Scalar>>();
     group_tree_branch_flattening_ = Parameters::Get<Parameters::GroupTreeBranchFlattening>();
+    group_tree_node_fraction_blend_ = Parameters::Get<Parameters::GroupTreeNodeFractionBlend>();
+    group_tree_node_fallback_from_wells_ = Parameters::Get<Parameters::GroupTreeNodeFallbackFromWells>();
+    group_tree_flattening_ = Parameters::Get<Parameters::GroupTreeFlattening>();
     group_tree_network_step_ = Parameters::Get<Parameters::GroupTreeNetworkStep>();
 }
 
@@ -420,6 +423,20 @@ void BlackoilModelParameters<Scalar>::registerParameters()
         ("Group-tree network solver: solve with branch tables flattened so that a branch's "
          "pressure drop never falls with flow (a unique network solution), then, if some branch "
          "ended on its flattened part, solve again with the real tables from that solution");
+    Parameters::Register<Parameters::GroupTreeNodeFractionBlend>
+        ("Group-tree network solver: below a branch table's first FLO value, blend the node's "
+         "fallback fractions (WFR, GFR) into those of its own flow -- the fallback at zero flow, "
+         "its own at the first FLO value -- instead of switching to the fallback there");
+    Parameters::Register<Parameters::GroupTreeNodeFallbackFromWells>
+        ("Group-tree network solver: take a node's fallback fractions from its wells' present "
+         "compositions, mixed as the node carries them, rather than from the node's flow at its "
+         "last converged solve");
+    Parameters::Register<Parameters::GroupTreeFlattening>
+        ("Group-tree network solver: how a tubing curve (beyond its IPR slope limit) or a "
+         "flattened branch table (falling with flow) is flattened: 'interval' (a too steep run "
+         "of FLO intervals replaced by the next flat enough one's extrapolation) or 'envelope' "
+         "(the lower envelope with slopes no steeper than the limit, continuous in THP and "
+         "composition)");
     Parameters::Register<Parameters::GroupTreeNetworkStep>
         ("Group-tree network solver: step control of its Newton solve: 'full' (the full Newton "
          "step) or 'linesearch' (halve the step until the residual norm drops)");

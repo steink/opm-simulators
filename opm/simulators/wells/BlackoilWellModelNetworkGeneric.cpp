@@ -760,13 +760,17 @@ solveGroupTree(const Network::ExtNetwork& network,
         }
     }
     // Below a node table's first FLO value the fractions of its flow at the
-    // previous converged solve apply; nodes without one get their wells'
-    // reference fractions in finalize().
+    // previous converged solve apply; nodes without one (with
+    // --group-tree-node-fallback-from-wells: nodes whose wells have flow) get
+    // their wells' reference fractions in finalize().
     for (std::size_t n = 1; n < order.size(); ++n) {
         if (const auto f = group_tree_node_fractions_.find(order[n]); f != group_tree_node_fractions_.end()) {
             system.setNodeExplicitFractions(static_cast<int>(n), f->second[0], f->second[1]);
         }
     }
+    system.setNodeFallbackFromWells(node_fallback_from_wells_);
+    system.setNodeFractionBlend(node_fraction_blend_);
+    system.setFlattening(envelope_flattening_ ? detail::Flattening::Envelope : detail::Flattening::Interval);
     system.finalize();
 
     std::vector<Scalar> guess(system.numNodes());

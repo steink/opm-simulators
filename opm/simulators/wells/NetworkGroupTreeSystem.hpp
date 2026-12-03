@@ -228,6 +228,25 @@ public:
         node_explicit_fractions_[node] = std::array<Scalar, 2>{wfr, gfr};
     }
 
+    /// Take every node's fallback fractions from its wells' reference rates
+    /// (Well::reference_q, mixed as the node would carry them) where these
+    /// have flow, before those set by setNodeExplicitFractions(): the
+    /// composition the node's wells have now rather than the one it had at
+    /// an earlier solve. Read by finalize().
+    void setNodeFallbackFromWells(const bool on) { node_fallback_from_wells_ = on; }
+
+    /// Below a node table's first FLO value, blend the node's fallback
+    /// fractions into those of its own flow (the explicit ones at zero flow,
+    /// its own at the first FLO value) instead of switching to them there,
+    /// which puts a jump into the node's row.
+    void setNodeFractionBlend(const bool on) { node_fraction_blend_ = on; }
+
+    /// How the slope-limited lookups -- the wells' tubing curves with an IPR
+    /// slope limit and the flattened branch tables -- flatten a curve steeper
+    /// than their limit: per FLO interval (default) or as the continuous lower
+    /// envelope (detail::Flattening).
+    void setFlattening(const detail::Flattening flattening) { flattening_ = flattening; }
+
     /// Each node's (WFR, GFR) for the given well rates (e.g. a converged
     /// result's well_phase_rates), for nodes with a table whose flow is at
     /// least the table's first FLO value; nullopt for the others and the
@@ -666,15 +685,17 @@ public:
             }
         }
 
-        // Nodes without fallback fractions: those of their wells' reference
-        // rates, mixed as the node would carry them.
+        // Nodes without fallback fractions (with setNodeFallbackFromWells():
+        // every node): those of their wells' reference rates, mixed as the
+        // node would carry them, where these have flow.
         std::vector<std::array<Scalar, NP>> reference(wells_.size());
         for (int w = 0; w < numWells(); ++w) {
             reference[w] = wells_[w].reference_q;
         }
         const auto mixed = nodeFlowsFromWellRates(reference);
         for (int i = 1; i <= numNodes(); ++i) {
-            if (node_explicit_fractions_[i].has_value() || !hasTable(nodes_[i])) {
+            const bool stored = node_explicit_fractions_[i].has_value() && !node_fallback_from_wells_;
+            if (stored || !hasTable(nodes_[i])) {
                 continue;
             }
             const auto& table = props_->getTable(nodes_[i].vfp_table);
@@ -722,7 +743,8 @@ public:
             const auto f = nodeFractions(i);
             const auto limited = props_->bhp_with_slope_limit(nodes_[i].vfp_table, -q[kWater], -q[kOil],
                                                               -q[kGas], result.node_pressure[nodes_[i].parent],
-                                                              node_alq_[i], f.wfr, f.gfr, f.fixed, false, Scalar{0});
+                                                              node_alq_[i], f.wfr, f.gfr, f.fixed, f.blend,
+                                                              Scalar{0}, flattening_);
             if (limited.limit != detail::SlopeLimit::Unflattened) {
                 out.push_back(i);
             }
@@ -1549,8 +1571,8 @@ public:
         }
         const auto f = wellFractions(well, q);
         return props_->bhp_with_slope_limit(well.vfp_table, -q[kWater], -q[kOil], -q[kGas],
-                                            thp, well.alq, f.wfr, f.gfr, f.fixed, false,
-                                            *well.ipr_slope_limit);
+                                            thp, well.alq, f.wfr, f.gfr, f.fixed, f.blend,
+                                            *well.ipr_slope_limit, flattening_);
     }
 
     /// The Jacobian of residual(), from the table derivatives. Every well rate
@@ -1774,12 +1796,14 @@ private:
     /// bhp() clips it at zero, which would describe a different function than
     /// the value on a downward-sloping part of the table.
     /// Explicit WFR/GFR handed to the VFP lookup, and whether they apply
-    /// everywhere (fixed) or only below the table's first FLO value.
+    /// everywhere (fixed) or only below the table's first FLO value -- there
+    /// at once, or blended into the flow's own (detail::getLookupFractions()).
     struct LookupFractions
     {
         Scalar wfr = 0;
         Scalar gfr = 0;
         bool fixed = false;
+        bool blend = false;
     };
 
     struct TableDerivatives
@@ -1796,14 +1820,14 @@ private:
         const Scalar limit = max_slope.value_or(std::numeric_limits<Scalar>::lowest());
         // props_->bhp*() want water, oil, gas and negative-for-production.
         const auto plain = props_->bhp_with_slope_limit(table, -q[kWater], -q[kOil], -q[kGas],
-                                                        thp, alq, f.wfr, f.gfr, f.fixed, false,
-                                                        limit);
+                                                        thp, alq, f.wfr, f.gfr, f.fixed, f.blend,
+                                                        limit, flattening_);
         using Eval = DenseAd::Evaluation<Scalar, NP>;
         const Eval aqua = Eval::createVariable(-q[kWater], kWater);
         const Eval liquid = Eval::createVariable(-q[kOil], kOil);
         const Eval vapour = Eval::createVariable(-q[kGas], kGas);
         const Eval ad = props_->bhp_with_slope_limit(table, aqua, liquid, vapour, thp, alq,
-                                                     f.wfr, f.gfr, f.fixed, false, limit);
+                                                     f.wfr, f.gfr, f.fixed, f.blend, limit, flattening_);
         TableDerivatives out;
         out.value = plain.evaluation.value;
         out.dthp = plain.evaluation.dthp;
@@ -1899,7 +1923,8 @@ private:
         }
         const auto f = nodeFractions(i);
         return props_->bhp_with_slope_limit(nodes_[i].vfp_table, -q[kWater], -q[kOil], -q[kGas],
-                                            upstream, node_alq_[i], f.wfr, f.gfr, f.fixed, false, Scalar{0})
+                                            upstream, node_alq_[i], f.wfr, f.gfr, f.fixed, f.blend,
+                                            Scalar{0}, flattening_)
             .evaluation.value;
     }
 
@@ -1911,10 +1936,13 @@ private:
     Scalar tableBhp(const int table, const Scalar thp, const std::array<Scalar, NP>& q, const Scalar alq,
                     const LookupFractions& f) const
     {
-        // props_->bhp() wants water, oil, gas (aqua, liquid, vapour); q here is
+        // props_->bhp*() want water, oil, gas (aqua, liquid, vapour); q here is
         // oil, water, gas (ProdGroupTreeBalancer's order) -- reordered right here,
-        // the one place the two conventions meet.
-        return props_->bhp(table, -q[kWater], -q[kOil], -q[kGas], thp, alq, f.wfr, f.gfr, f.fixed);
+        // the one place the two conventions meet. Without a slope limit the
+        // slope-limited lookup is bhp() bit for bit, and it can blend.
+        return props_->bhp_with_slope_limit(table, -q[kWater], -q[kOil], -q[kGas], thp, alq, f.wfr, f.gfr,
+                                            f.fixed, f.blend, std::numeric_limits<Scalar>::lowest())
+            .evaluation.value;
     }
 
     /// What a well's tubing lookup is evaluated with: the fractions of its
@@ -1930,11 +1958,13 @@ private:
     }
 
     /// What node \p i's table is evaluated with: the fractions of its own
-    /// flow, and below the table's first FLO value its fallback fractions.
+    /// flow, and below the table's first FLO value its fallback fractions --
+    /// blended into its own with setNodeFractionBlend().
     LookupFractions nodeFractions(const int i) const
     {
         const auto& f = node_explicit_fractions_[i];
-        return f.has_value() ? LookupFractions{(*f)[0], (*f)[1], false} : LookupFractions{};
+        return f.has_value() ? LookupFractions{(*f)[0], (*f)[1], false, node_fraction_blend_}
+                             : LookupFractions{0, 0, false, node_fraction_blend_};
     }
 
     /// The phase-rate weights a given target mode measures, in this class's
@@ -1994,6 +2024,9 @@ private:
     std::vector<Scalar> node_alq_{Scalar{0}};   // parallel to nodes_; see addNode()
     std::vector<bool> node_flattened_{false};   // parallel to nodes_; see setNodeFlattening()
     std::vector<std::optional<std::array<Scalar, 2>>> node_explicit_fractions_{std::nullopt};   // see setNodeExplicitFractions()
+    bool node_fraction_blend_ = false;         // see setNodeFractionBlend()
+    detail::Flattening flattening_ = detail::Flattening::Interval;   // see setFlattening()
+    bool node_fallback_from_wells_ = false;    // see setNodeFallbackFromWells()
     std::vector<std::optional<Scalar>> fixed_pressure_{std::nullopt};   // parallel to nodes_; see setFixedPressure()
     std::vector<Well> wells_;
     std::vector<ActiveNode> activeNodes_;
