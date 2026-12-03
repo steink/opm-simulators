@@ -538,6 +538,7 @@ list (APPEND TEST_SOURCE_FILES
   tests/test_LogOutputHelper.cpp
   tests/test_milu.cpp
   tests/test_multmatrixtransposed.cpp
+  tests/test_networkgrouptreefailures.cpp
   tests/test_networkgrouptreesystem.cpp
   tests/test_networkpressure.cpp
   tests/test_nonnc.cpp
@@ -733,6 +734,10 @@ list (APPEND TEST_DATA_FILES
   tests/COMP_EXPLICIT_SOIL_SGAS.DATA
   tests/drsdt_initial_rs.DATA
   tests/equil_base.DATA
+  tests/grouptree_model5_systems.txt
+  tests/grouptree_model5_tables.txt
+  tests/grouptree_norne_systems.txt
+  tests/grouptree_norne_tables.txt
   tests/numaquifer_equil_immobile.DATA
   tests/numaquifer_equil_mismatch.DATA
   tests/numaquifer_equil_tolerance.DATA
