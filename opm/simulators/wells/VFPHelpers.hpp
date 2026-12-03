@@ -93,6 +93,25 @@ enum class SlopeLimit
 };
 
 /**
+ * How a slope-limited lookup flattens a curve that falls more steeply than its
+ * limit s (VFPHelpers::interpolateWithSlopeLimit()).
+ */
+enum class Flattening
+{
+    //! Per FLO interval: a run of intervals steeper than s is replaced by the
+    //! backward extrapolation of the next interval that is not. Decided at the
+    //! query's THP and fractions, so the curve jumps where an interval's slope
+    //! crosses s as these change.
+    Interval,
+    //! The lower envelope E(q) = min over q' >= q of T(q') + |s| (q' - q), with
+    //! q' up to the last FLO value: continuous in every argument, nowhere
+    //! steeper than s, and the table itself where no point further up the
+    //! axis lies below that line. Flagged Bridged wherever it lies below the
+    //! table.
+    Envelope,
+};
+
+/**
  * A slope-limited lookup's value and derivatives, plus what it had to do.
  */
 template<class Scalar>
@@ -289,6 +308,10 @@ public:
      * \p flo is the query FLO oriented along the table's own axis (positive),
      * i.e. already sign-flipped from OPM's negative-for-production rates, and
      * must be the same value \p flo_i was found for.
+     *
+     * The above is detail::Flattening::Interval; with
+     * detail::Flattening::Envelope the result is the table's lower envelope
+     * with slopes no steeper than \p max_slope instead (see there).
      */
     static detail::SlopeLimitedEvaluation<Scalar>
     interpolateWithSlopeLimit(const VFPProdTable& table,
@@ -298,7 +321,8 @@ public:
                               const detail::InterpData<Scalar>& wfr_i,
                               const detail::InterpData<Scalar>& gfr_i,
                               const detail::InterpData<Scalar>& alq_i,
-                              const Scalar max_slope);
+                              const Scalar max_slope,
+                              const detail::Flattening flattening = detail::Flattening::Interval);
 
     static detail::VFPEvaluation<Scalar> bhp(const VFPProdTable& table,
                                              const Scalar aqua,

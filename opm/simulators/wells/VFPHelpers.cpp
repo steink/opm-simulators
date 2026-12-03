@@ -319,10 +319,42 @@ interpolateWithSlopeLimit(const VFPProdTable& table,
                           const detail::InterpData<Scalar>& wfr_i,
                           const detail::InterpData<Scalar>& gfr_i,
                           const detail::InterpData<Scalar>& alq_i,
-                          const Scalar max_slope)
+                          const Scalar max_slope,
+                          const detail::Flattening flattening)
 {
     detail::SlopeLimitedEvaluation<Scalar> out;
     out.evaluation = interpolate(table, flo_i, thp_i, wfr_i, gfr_i, alq_i);
+
+    if (flattening == detail::Flattening::Envelope) {
+        // No limit at all (the plain lookup through this function): nothing
+        // further up the axis can lie below a line of infinite slope.
+        if (!(max_slope > std::numeric_limits<Scalar>::lowest())) {
+            return out;
+        }
+        const auto& flo_axis = table.getFloAxis();
+        const Scalar q = (flo < Scalar{0}) ? Scalar{0} : flo;
+        // T is linear between knots, and so is T(q') + |s| (q' - q) in q':
+        // its minimum over q' >= q is at q itself or at a knot above q. The
+        // knot that starts q's own interval, even when it lies above q (a
+        // query below the first FLO value), is on the line through q and so
+        // never lower.
+        for (std::size_t k = static_cast<std::size_t>(flo_i.ind_[0]) + 1; k < flo_axis.size(); ++k) {
+            if (!(flo_axis[k] > q)) {
+                continue;
+            }
+            detail::InterpData<Scalar> knot;
+            knot.ind_[0] = static_cast<int>(k);
+            knot.ind_[1] = static_cast<int>(k);
+            auto e = interpolate(table, knot, thp_i, wfr_i, gfr_i, alq_i);
+            e.value += max_slope * (q - static_cast<Scalar>(flo_axis[k]));
+            e.dflo = max_slope;
+            if (e.value < out.evaluation.value) {
+                out.evaluation = e;
+                out.limit = detail::SlopeLimit::Bridged;
+            }
+        }
+        return out;
+    }
 
     // The common case by far: this well is operating on the friction-dominated
     // branch, where the curve is flatter than its own IPR and there is nothing

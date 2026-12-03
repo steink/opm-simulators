@@ -102,7 +102,8 @@ bhp_with_slope_limit(const int    table_id,
                      const Scalar explicit_gfr,
                      const bool   use_expvfp,
                      const bool   blend,
-                     const Scalar max_slope) const
+                     const Scalar max_slope,
+                     const detail::Flattening flattening) const
 {
     const VFPProdTable& table = detail::getTable(m_tables, table_id);
 
@@ -121,7 +122,8 @@ bhp_with_slope_limit(const int    table_id,
     const auto alq_i = VFPHelpers<Scalar>::findInterpData(alq, table.getALQAxis());
 
     return VFPHelpers<Scalar>::interpolateWithSlopeLimit(table, -flo, flo_i, thp_i,
-                                                         wfr_i, gfr_i, alq_i, max_slope);
+                                                         wfr_i, gfr_i, alq_i, max_slope,
+                                                         flattening);
 }
 
 template<class Scalar>
@@ -241,6 +243,7 @@ bhp_with_slope_limit(const int       table_id,
                      const bool      use_expvfp,
                      const bool      blend,
                      const Scalar    max_slope,
+                     const detail::Flattening flattening,
                      detail::SlopeLimit* limit) const
 {
     //Get the table
@@ -260,7 +263,7 @@ bhp_with_slope_limit(const int       table_id,
     const auto alq_i = VFPHelpers<Scalar>::findInterpData( alq, table.getALQAxis());
 
     const auto limited = VFPHelpers<Scalar>::interpolateWithSlopeLimit(
-        table, -flo.value(), flo_i, thp_i, wfr_i, gfr_i, alq_i, max_slope);
+        table, -flo.value(), flo_i, thp_i, wfr_i, gfr_i, alq_i, max_slope, flattening);
     if (limit != nullptr) {
         *limit = limited.limit;
     }
@@ -298,6 +301,7 @@ bhp_with_slope_limit(const int       table_id,
                                                const bool,         \
                                                const bool,         \
                                                const T ,           \
+                                               const detail::Flattening, \
                                                detail::SlopeLimit*) const;
 
 #define INSTANTIATE_TYPE(T)                        \

@@ -923,6 +923,73 @@ BOOST_AUTO_TEST_CASE(ClampedWhenNoIntervalIsFlatEnough)
     BOOST_CHECK_CLOSE(limited.evaluation.value, (30.0 * bar) + limit * (5.0 * m3d), 1e-8);
 }
 
+// The envelope: on the rising branch the table itself, bit for bit; on the
+// falling branch min over the knots above of T(knot) + |s| (knot - flo).
+BOOST_AUTO_TEST_CASE(EnvelopeOfTheHumpedTable)
+{
+    const auto deck = Opm::Parser{}.parseString(kHumpedVfpProd);
+    const Opm::VFPProdTable table(deck["VFPPROD"].front(), false, Opm::UnitSystem{});
+    const auto props = humpedProps(table);
+    const auto lookup = [&](const double flo, const double limit) {
+        const auto q = oilRate(flo);
+        return props.bhp_with_slope_limit(table.getTableNum(), q[0], q[1], q[2], 20.0 * bar, 0.0, 0.0, 0.0,
+                                          false, false, limit, Opm::detail::Flattening::Envelope);
+    };
+    for (const double flo : {32.0, 45.0}) {
+        const auto q = oilRate(flo);
+        const double plain = props.bhp(table.getTableNum(), q[0], q[1], q[2], 20.0 * bar, 0.0, 0.0, 0.0, false);
+        const auto limited = lookup(flo, -0.75 * bar / m3d);
+        BOOST_CHECK_EQUAL(limited.evaluation.value, plain);
+        BOOST_CHECK(limited.limit == Opm::detail::SlopeLimit::Unflattened);
+    }
+    // flo 15, s = -0.75: knot 20 gives 20 + 0.75 * 5 = 23.75, below T(15) = 25
+    // and the other knots (knot 30: 15 + 0.75 * 15 = 26.25).
+    const auto steep = lookup(15.0, -0.75 * bar / m3d);
+    BOOST_CHECK(steep.limit == Opm::detail::SlopeLimit::Bridged);
+    BOOST_CHECK_CLOSE(steep.evaluation.value, 23.75 * bar, 1e-8);
+    BOOST_CHECK_CLOSE(steep.evaluation.dflo, -0.75 * bar / m3d, 1e-8);
+    // s = 0 (a branch table): the running minimum from the right, the table's
+    // minimum at flo 30 (15 bar), flat.
+    const auto branch = lookup(15.0, 0.0);
+    BOOST_CHECK_CLOSE(branch.evaluation.value, 15.0 * bar, 1e-8);
+    BOOST_CHECK_SMALL(branch.evaluation.dflo, 1e-12);
+}
+
+// Two THP rows, the first interval steeper than the limit at the low THP
+// (-1 bar/(m3/d)) and flatter at the high one (-0.6): its slope crosses the
+// limit (-0.75) at THP 22.5 bar. Interval flattening jumps there; the
+// envelope is continuous.
+BOOST_AUTO_TEST_CASE(EnvelopeContinuousInThp)
+{
+    const std::string vfp = R"(
+VFPPROD
+     9     250.00      OIL        WCT         GOR         THP        GRAT      METRIC   BHP      /
+       10.0  20.0  30.0  40.0  50.0 /
+      10.00  30.00 /
+      0.000 /
+       100.0 /
+        0.0 /
+  1  1  1  1    30.0   20.0   15.0   25.0   40.0 /
+  2  1  1  1    40.0   34.0   30.0   35.0   50.0 /
+)";
+    const auto deck = Opm::Parser{}.parseString(vfp);
+    const Opm::VFPProdTable table(deck["VFPPROD"].front(), false, Opm::UnitSystem{});
+    const auto props = humpedProps(table);
+    const double limit = -0.75 * bar / m3d;
+    const auto q = oilRate(12.0);
+    const auto at = [&](const double thp, const Opm::detail::Flattening flattening) {
+        return props.bhp_with_slope_limit(table.getTableNum(), q[0], q[1], q[2], thp * bar, 0.0, 0.0, 0.0,
+                                          false, false, limit, flattening).evaluation.value;
+    };
+    const double eps = 1.0e-6;
+    const double interval_jump = at(22.5 + eps, Opm::detail::Flattening::Interval)
+        - at(22.5 - eps, Opm::detail::Flattening::Interval);
+    BOOST_CHECK_GT(std::abs(interval_jump), 1.0 * bar);
+    const double envelope_jump = at(22.5 + eps, Opm::detail::Flattening::Envelope)
+        - at(22.5 - eps, Opm::detail::Flattening::Envelope);
+    BOOST_CHECK_SMALL(envelope_jump, 1.0e-3 * bar);
+}
+
 BOOST_AUTO_TEST_SUITE_END() // SlopeLimitTests
 
 BOOST_AUTO_TEST_SUITE(LowFlowFractionTests)
