@@ -113,6 +113,10 @@ public:
      * is already flatter than the IPR, which is where a well normally sits --
      * this *is* bhp(), bit for bit, with limit == Unflattened.
      *
+     * With \p blend, below the table's first FLO value the fractions go
+     * continuously from the explicit ones at zero flow to the rates' own
+     * instead of switching -- see detail::getLookupFractions().
+     *
      * Returns the value and all five partials together, since a caller that
      * needs the flattened curve generally needs its derivatives to match it:
      * the value and the derivative always come from one and the same line
@@ -129,6 +133,7 @@ public:
                          const Scalar explicit_wfr,
                          const Scalar explicit_gfr,
                          const bool   use_expvfp,
+                         const bool   blend,
                          const Scalar max_slope) const;
 
     /**
@@ -147,6 +152,7 @@ public:
                                   const Scalar    explicit_wfr,
                                   const Scalar    explicit_gfr,
                                   const bool      use_expvfp,
+                                  const bool      blend,
                                   const Scalar    max_slope,
                                   detail::SlopeLimit* limit = nullptr) const;
 

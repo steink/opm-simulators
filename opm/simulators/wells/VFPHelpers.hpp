@@ -21,10 +21,12 @@
 #ifndef OPM_AUTODIFF_VFPHELPERS_HPP_
 #define OPM_AUTODIFF_VFPHELPERS_HPP_
 
+#include <array>
 #include <functional>
 #include <map>
 #include <vector>
 #include <optional>
+#include <utility>
 
 /**
  * This file contains a set of helper functions used by VFPProd / VFPInj.
@@ -175,6 +177,42 @@ T getGFR(const VFPProdTable& table,
          const T& aqua,
          const T& liquid,
          const T& vapour);
+
+/**
+ * The phase rates [water, oil, gas] (positive) of unit FLO whose WFR and GFR
+ * in \p table are \p wfr and \p gfr, or nullopt if no non-negative rates have
+ * them.
+ */
+template <typename Scalar>
+std::optional<std::array<Scalar, 3>> getRatesOfFractions(const VFPProdTable& table,
+                                                         const Scalar wfr,
+                                                         const Scalar gfr);
+
+/**
+ * The (WFR, GFR) a production table is looked up with at the phase rates
+ * \p aqua, \p liquid, \p vapour (negative for production): the rates' own,
+ * and \p explicit_wfr, \p explicit_gfr with \p use_vfpexplicit or below the
+ * table's first FLO value.
+ *
+ * With \p blend, below a positive first FLO value the fractions are those of
+ * the rates' own composition mixed with the explicit fractions' one
+ * (getRatesOfFractions()), the own share rising as a smoothstep in FLO from 0
+ * at zero flow to 1 at the first FLO value: the fractions then go
+ * continuously, with a continuous derivative that is zero at both ends, from
+ * the explicit ones at zero flow to the rates' own at the first FLO value
+ * instead of jumping there. With a first FLO value of zero or less the
+ * explicit fractions apply at zero flow only, and where no rates have the
+ * explicit fractions the switch at the first FLO value is kept.
+ */
+template <typename T, typename Scalar>
+std::pair<T, T> getLookupFractions(const VFPProdTable& table,
+                                   const T& aqua,
+                                   const T& liquid,
+                                   const T& vapour,
+                                   const Scalar explicit_wfr,
+                                   const Scalar explicit_gfr,
+                                   const bool use_vfpexplicit,
+                                   const bool blend);
 
 /**
  * Returns the table from the map if found, or throws an exception

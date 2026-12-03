@@ -39,6 +39,7 @@
 #include <opm/input/eclipse/Deck/Deck.hpp>
 #include <opm/input/eclipse/Parser/Parser.hpp>
 #include <opm/input/eclipse/Units/UnitSystem.hpp>
+#include <opm/material/densead/Evaluation.hpp>
 #include <opm/simulators/wells/VFPHelpers.hpp>
 #include <opm/simulators/wells/VFPProdProperties.hpp>
 #include <opm/input/eclipse/Schedule/VFPProdTable.hpp>
@@ -851,7 +852,7 @@ BOOST_AUTO_TEST_CASE(FlatBranchIsUntouched)
         const double plain = props.bhp(table.getTableNum(), q[0], q[1], q[2],
                                        20.0 * bar, 0.0, 0.0, 0.0, false);
         const auto limited = props.bhp_with_slope_limit(table.getTableNum(), q[0], q[1], q[2],
-                                                        20.0 * bar, 0.0, 0.0, 0.0, false, limit);
+                                                        20.0 * bar, 0.0, 0.0, 0.0, false, false, limit);
         BOOST_CHECK_EQUAL(limited.evaluation.value, plain);
         BOOST_CHECK(limited.limit == Opm::detail::SlopeLimit::Unflattened);
     }
@@ -870,7 +871,7 @@ BOOST_AUTO_TEST_CASE(SteepBranchExtrapolatesTheNextFlatInterval)
     for (const double flo : {12.0, 15.0, 18.0}) {
         const auto q = oilRate(flo);
         const auto limited = props.bhp_with_slope_limit(table.getTableNum(), q[0], q[1], q[2],
-                                                        20.0 * bar, 0.0, 0.0, 0.0, false, limit);
+                                                        20.0 * bar, 0.0, 0.0, 0.0, false, false, limit);
         BOOST_CHECK(limited.limit == Opm::detail::SlopeLimit::Bridged);
         BOOST_CHECK_CLOSE(limited.evaluation.value, (30.0 - 0.5 * flo) * bar, 1e-8);
         // The derivative must describe the same line the value came from.
@@ -893,9 +894,9 @@ BOOST_AUTO_TEST_CASE(ContinuousWhereFlatteningStops)
     const auto above = oilRate(20.0 + eps);
 
     const auto lo = props.bhp_with_slope_limit(table.getTableNum(), below[0], below[1], below[2],
-                                               20.0 * bar, 0.0, 0.0, 0.0, false, limit);
+                                               20.0 * bar, 0.0, 0.0, 0.0, false, false, limit);
     const auto hi = props.bhp_with_slope_limit(table.getTableNum(), above[0], above[1], above[2],
-                                               20.0 * bar, 0.0, 0.0, 0.0, false, limit);
+                                               20.0 * bar, 0.0, 0.0, 0.0, false, false, limit);
 
     BOOST_CHECK(lo.limit == Opm::detail::SlopeLimit::Bridged);
     BOOST_CHECK(hi.limit == Opm::detail::SlopeLimit::Unflattened);
@@ -915,7 +916,7 @@ BOOST_AUTO_TEST_CASE(ClampedWhenNoIntervalIsFlatEnough)
     const double limit = 2.0 * bar / m3d;
     const auto q = oilRate(15.0);
     const auto limited = props.bhp_with_slope_limit(table.getTableNum(), q[0], q[1], q[2],
-                                                    20.0 * bar, 0.0, 0.0, 0.0, false, limit);
+                                                    20.0 * bar, 0.0, 0.0, 0.0, false, false, limit);
     BOOST_CHECK(limited.limit == Opm::detail::SlopeLimit::Clamped);
     BOOST_CHECK_CLOSE(limited.evaluation.dflo, limit, 1e-8);
     // Anchored on its own interval's left-hand end: 30 bar at flo = 10.
@@ -923,6 +924,187 @@ BOOST_AUTO_TEST_CASE(ClampedWhenNoIntervalIsFlatEnough)
 }
 
 BOOST_AUTO_TEST_SUITE_END() // SlopeLimitTests
+
+BOOST_AUTO_TEST_SUITE(LowFlowFractionTests)
+
+namespace {
+
+// One thp row over liquid flo = 100..400 m3/d, two water cuts: bhp rises by
+// 100 bar from water cut 0 to 1, so a jump in the water cut the lookup uses
+// shows up in its value.
+const std::string kWctVfpProd = R"(
+VFPPROD
+     8     250.00      LIQ        WCT         GOR         THP        GRAT      METRIC   BHP      /
+      100.0  200.0  400.0 /
+      20.00 /
+      0.0  1.0 /
+      100.0 /
+      0.0 /
+  1  1  1  1    100.0  110.0  130.0 /
+  1  2  1  1    200.0  210.0  230.0 /
+)";
+
+constexpr double m3d = 1.0 / 86400.0;
+constexpr double bar = 1.0e5;
+
+// The fallback (explicit) fractions every test here uses.
+constexpr double kWctFallback = 0.2;
+constexpr double kGorFallback = 150.0;
+
+// Rates (aqua, liquid, vapour; negative for production) of a liquid flow of
+// flo m3/d with water cut wct and gas-oil ratio gor.
+std::array<double, 3> liquidRates(const double flo_m3d, const double wct, const double gor)
+{
+    const double oil = (1.0 - wct) * flo_m3d * m3d;
+    return {-wct * flo_m3d * m3d, -oil, -gor * oil};
+}
+
+Opm::VFPProdTable wctTable()
+{
+    const auto deck = Opm::Parser{}.parseString(kWctVfpProd);
+    return Opm::VFPProdTable(deck["VFPPROD"].front(), false, Opm::UnitSystem{});
+}
+
+std::pair<double, double> fractions(const Opm::VFPProdTable& table, const std::array<double, 3>& q,
+                                    const bool use_vfpexplicit, const bool blend)
+{
+    return Opm::detail::getLookupFractions(table, q[0], q[1], q[2], kWctFallback, kGorFallback,
+                                           use_vfpexplicit, blend);
+}
+
+} // namespace
+
+// Without blend: the switch at the first FLO value (100 m3/d) as before.
+BOOST_AUTO_TEST_CASE(SwitchWithoutBlend)
+{
+    const auto table = wctTable();
+    const auto below = fractions(table, liquidRates(50.0, 0.6, 100.0), false, false);
+    BOOST_CHECK_EQUAL(below.first, kWctFallback);
+    BOOST_CHECK_EQUAL(below.second, kGorFallback);
+    const auto above = fractions(table, liquidRates(150.0, 0.6, 100.0), false, false);
+    BOOST_CHECK_CLOSE(above.first, 0.6, 1e-10);
+    BOOST_CHECK_CLOSE(above.second, 100.0, 1e-10);
+    // WVFPEXP: the explicit fractions everywhere, with or without blend.
+    for (const bool blend : {false, true}) {
+        const auto expl = fractions(table, liquidRates(150.0, 0.6, 100.0), true, blend);
+        BOOST_CHECK_EQUAL(expl.first, kWctFallback);
+        BOOST_CHECK_EQUAL(expl.second, kGorFallback);
+    }
+}
+
+// With blend: the explicit fractions at zero flow, the rates' own at and above
+// the first FLO value, and in between those of the own composition mixed with
+// the explicit one, the own share a smoothstep in FLO / (first FLO value).
+BOOST_AUTO_TEST_CASE(BlendBelowTheFirstFlo)
+{
+    const auto table = wctTable();
+    const auto zero = fractions(table, {0.0, 0.0, 0.0}, false, true);
+    BOOST_CHECK_CLOSE(zero.first, kWctFallback, 1e-10);
+    BOOST_CHECK_CLOSE(zero.second, kGorFallback, 1e-10);
+    for (const double flo : {100.0, 150.0}) {
+        const auto q = liquidRates(flo, 0.6, 100.0);
+        BOOST_CHECK(fractions(table, q, false, true) == fractions(table, q, false, false));
+    }
+    // 25 m3/d: own share s = 0.25^2 (3 - 2 * 0.25) = 0.15625 per unit liquid.
+    // Water cut, with a liquid FLO, mixes by liquid: s * 0.6 + (1 - s) * 0.2.
+    // GOR by oil: oil s * 0.4 + (1 - s) * 0.8, gas s * 40 + (1 - s) * 120.
+    const double sh = 0.15625;
+    const auto mid = fractions(table, liquidRates(25.0, 0.6, 100.0), false, true);
+    BOOST_CHECK_CLOSE(mid.first, sh * 0.6 + (1 - sh) * 0.2, 1e-10);
+    BOOST_CHECK_CLOSE(mid.second, (sh * 40 + (1 - sh) * 120) / (sh * 0.4 + (1 - sh) * 0.8), 1e-10);
+}
+
+// Blended, the lookup is continuous at the first FLO value; switched, it jumps
+// by 100 bar times the difference in water cut (0.6 - 0.2).
+BOOST_AUTO_TEST_CASE(LookupContinuousAtTheFirstFlo)
+{
+    const auto table = wctTable();
+    Opm::VFPProdProperties<double> props;
+    props.addTable(table);
+    const double eps = 1.0e-6;
+    const double no_limit = std::numeric_limits<double>::lowest();
+    for (const bool blend : {false, true}) {
+        const auto lo = liquidRates(100.0 - eps, 0.6, 100.0);
+        const auto hi = liquidRates(100.0 + eps, 0.6, 100.0);
+        const double bhp_lo = props.bhp_with_slope_limit(table.getTableNum(), lo[0], lo[1], lo[2], 20.0 * bar,
+                                                         0.0, kWctFallback, kGorFallback, false, blend, no_limit)
+                                  .evaluation.value;
+        const double bhp_hi = props.bhp_with_slope_limit(table.getTableNum(), hi[0], hi[1], hi[2], 20.0 * bar,
+                                                         0.0, kWctFallback, kGorFallback, false, blend, no_limit)
+                                  .evaluation.value;
+        if (blend) {
+            BOOST_CHECK_CLOSE(bhp_lo, bhp_hi, 1e-4);
+        } else {
+            BOOST_CHECK_CLOSE(bhp_hi - bhp_lo, 40.0 * bar, 1e-3);
+        }
+    }
+}
+
+// The blend's derivatives agree with differences of its values, and vanish as
+// the flow does (as the explicit fractions' own do).
+BOOST_AUTO_TEST_CASE(BlendDerivatives)
+{
+    using Eval = Opm::DenseAd::Evaluation<double, 3>;
+    const auto table = wctTable();
+    {
+        const auto q = liquidRates(0.01, 0.6, 100.0);
+        const auto [wfr, gfr] = Opm::detail::getLookupFractions(
+            table, Eval::createVariable(q[0], 0), Eval::createVariable(q[1], 1), Eval::createVariable(q[2], 2),
+            kWctFallback, kGorFallback, false, true);
+        // A linear share would give d(WCT)/d(water) = 0.8 / (100 m3/d).
+        for (int p = 0; p < 3; ++p) {
+            BOOST_CHECK_SMALL(wfr.derivative(p), 1e-3 * 0.8 / (100.0 * m3d));
+            BOOST_CHECK_SMALL(gfr.derivative(p), 1e-3 * 150.0 / (100.0 * m3d));
+        }
+    }
+    const auto q = liquidRates(40.0, 0.6, 100.0);
+    const Eval aqua = Eval::createVariable(q[0], 0);
+    const Eval liquid = Eval::createVariable(q[1], 1);
+    const Eval vapour = Eval::createVariable(q[2], 2);
+    const auto [wfr, gfr] = Opm::detail::getLookupFractions(table, aqua, liquid, vapour, kWctFallback,
+                                                            kGorFallback, false, true);
+    const double h = 1.0e-4 * m3d;
+    for (int p = 0; p < 3; ++p) {
+        auto plus = q;
+        auto minus = q;
+        plus[p] += h;
+        minus[p] -= h;
+        const auto fp = fractions(table, plus, false, true);
+        const auto fm = fractions(table, minus, false, true);
+        const double dwfr = (fp.first - fm.first) / (2 * h);
+        const double dgfr = (fp.second - fm.second) / (2 * h);
+        BOOST_CHECK_SMALL(wfr.derivative(p) - dwfr, 1e-6 * (std::abs(dwfr) + 1.0 / m3d));
+        BOOST_CHECK_SMALL(gfr.derivative(p) - dgfr, 1e-6 * (std::abs(dgfr) + 100.0 / m3d));
+    }
+}
+
+// getRatesOfFractions() inverts getWFR() and getGFR() for every combination of
+// FLO, WFR and GFR types.
+BOOST_AUTO_TEST_CASE(RatesOfFractionsRoundTrip)
+{
+    using T = Opm::VFPProdTable;
+    const std::array<double, 3> rates{0.3, 0.5, 40.0};   // water, oil, gas
+    for (const auto flo : {T::FLO_TYPE::FLO_OIL, T::FLO_TYPE::FLO_LIQ, T::FLO_TYPE::FLO_GAS}) {
+        for (const auto wfr : {T::WFR_TYPE::WFR_WOR, T::WFR_TYPE::WFR_WCT, T::WFR_TYPE::WFR_WGR}) {
+            for (const auto gfr : {T::GFR_TYPE::GFR_GOR, T::GFR_TYPE::GFR_GLR, T::GFR_TYPE::GFR_OGR}) {
+                const T table(1, 0.0, flo, wfr, gfr, T::ALQ_TYPE::ALQ_UNDEF, {1.0, 2.0}, {1.0}, {0.0},
+                              {0.0}, {0.0}, {1.0, 1.0});
+                const double w = -rates[0];
+                const double o = -rates[1];
+                const double g = -rates[2];
+                const double unit_flo = -Opm::detail::getFlo(table, w, o, g);
+                const auto c = Opm::detail::getRatesOfFractions(table, Opm::detail::getWFR(table, w, o, g),
+                                                                Opm::detail::getGFR(table, w, o, g));
+                BOOST_REQUIRE(c.has_value());
+                for (int p = 0; p < 3; ++p) {
+                    BOOST_CHECK_CLOSE((*c)[p], rates[p] / unit_flo, 1e-10);
+                }
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_SUITE_END() // LowFlowFractionTests
 
 BOOST_AUTO_TEST_SUITE(MaxFlowingThpTests)
 

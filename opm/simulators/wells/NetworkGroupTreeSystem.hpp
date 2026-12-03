@@ -722,7 +722,7 @@ public:
             const auto f = nodeFractions(i);
             const auto limited = props_->bhp_with_slope_limit(nodes_[i].vfp_table, -q[kWater], -q[kOil],
                                                               -q[kGas], result.node_pressure[nodes_[i].parent],
-                                                              node_alq_[i], f.wfr, f.gfr, f.fixed, Scalar{0});
+                                                              node_alq_[i], f.wfr, f.gfr, f.fixed, false, Scalar{0});
             if (limited.limit != detail::SlopeLimit::Unflattened) {
                 out.push_back(i);
             }
@@ -1549,7 +1549,7 @@ public:
         }
         const auto f = wellFractions(well, q);
         return props_->bhp_with_slope_limit(well.vfp_table, -q[kWater], -q[kOil], -q[kGas],
-                                            thp, well.alq, f.wfr, f.gfr, f.fixed,
+                                            thp, well.alq, f.wfr, f.gfr, f.fixed, false,
                                             *well.ipr_slope_limit);
     }
 
@@ -1796,14 +1796,14 @@ private:
         const Scalar limit = max_slope.value_or(std::numeric_limits<Scalar>::lowest());
         // props_->bhp*() want water, oil, gas and negative-for-production.
         const auto plain = props_->bhp_with_slope_limit(table, -q[kWater], -q[kOil], -q[kGas],
-                                                        thp, alq, f.wfr, f.gfr, f.fixed,
+                                                        thp, alq, f.wfr, f.gfr, f.fixed, false,
                                                         limit);
         using Eval = DenseAd::Evaluation<Scalar, NP>;
         const Eval aqua = Eval::createVariable(-q[kWater], kWater);
         const Eval liquid = Eval::createVariable(-q[kOil], kOil);
         const Eval vapour = Eval::createVariable(-q[kGas], kGas);
         const Eval ad = props_->bhp_with_slope_limit(table, aqua, liquid, vapour, thp, alq,
-                                                     f.wfr, f.gfr, f.fixed, limit);
+                                                     f.wfr, f.gfr, f.fixed, false, limit);
         TableDerivatives out;
         out.value = plain.evaluation.value;
         out.dthp = plain.evaluation.dthp;
@@ -1899,7 +1899,7 @@ private:
         }
         const auto f = nodeFractions(i);
         return props_->bhp_with_slope_limit(nodes_[i].vfp_table, -q[kWater], -q[kOil], -q[kGas],
-                                            upstream, node_alq_[i], f.wfr, f.gfr, f.fixed, Scalar{0})
+                                            upstream, node_alq_[i], f.wfr, f.gfr, f.fixed, false, Scalar{0})
             .evaluation.value;
     }
 

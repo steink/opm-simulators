@@ -424,12 +424,8 @@ bhp(const VFPProdTable& table,
 {
     //Find interpolation variables
     Scalar flo = detail::getFlo(table, aqua, liquid, vapour);
-    Scalar wfr = detail::getWFR(table, aqua, liquid, vapour);
-    Scalar gfr = detail::getGFR(table, aqua, liquid, vapour);
-    if (use_vfpexplicit || -flo < table.getFloAxis().front()) {
-        wfr = explicit_wfr;
-        gfr = explicit_gfr;
-    }
+    const auto [wfr, gfr] = detail::getLookupFractions(table, aqua, liquid, vapour, explicit_wfr,
+                                                       explicit_gfr, use_vfpexplicit, /*blend*/ false);
 
     //First, find the values to interpolate between
     //Recall that flo is negative in Opm, so switch sign.
@@ -964,6 +960,109 @@ T getGFR(const VFPProdTable& table,
     }
 }
 
+template <typename Scalar>
+std::optional<std::array<Scalar, 3>> getRatesOfFractions(const VFPProdTable& table,
+                                                         const Scalar wfr,
+                                                         const Scalar gfr)
+{
+    // Rows in the rates (w, o, g): FLO = 1, and the WFR and GFR definitions,
+    // each written as a linear relation with zero on the right.
+    std::array<std::array<Scalar, 3>, 3> a{};
+    switch (table.getFloType()) {
+    case VFPProdTable::FLO_TYPE::FLO_OIL: a[0] = {0, 1, 0}; break;
+    case VFPProdTable::FLO_TYPE::FLO_LIQ: a[0] = {1, 1, 0}; break;
+    case VFPProdTable::FLO_TYPE::FLO_GAS: a[0] = {0, 0, 1}; break;
+    default: throw std::logic_error("Invalid FLO_TYPE");
+    }
+    switch (table.getWFRType()) {
+    case VFPProdTable::WFR_TYPE::WFR_WOR: a[1] = {1, -wfr, 0}; break;         // w = WOR o
+    case VFPProdTable::WFR_TYPE::WFR_WCT: a[1] = {1 - wfr, -wfr, 0}; break;   // w = WCT (w + o)
+    case VFPProdTable::WFR_TYPE::WFR_WGR: a[1] = {1, 0, -wfr}; break;         // w = WGR g
+    default: throw std::logic_error("Invalid WFR_TYPE");
+    }
+    switch (table.getGFRType()) {
+    case VFPProdTable::GFR_TYPE::GFR_GOR: a[2] = {0, -gfr, 1}; break;         // g = GOR o
+    case VFPProdTable::GFR_TYPE::GFR_GLR: a[2] = {-gfr, -gfr, 1}; break;      // g = GLR (w + o)
+    case VFPProdTable::GFR_TYPE::GFR_OGR: a[2] = {0, 1, -gfr}; break;         // o = OGR g
+    default: throw std::logic_error("Invalid GFR_TYPE");
+    }
+    // The right-hand side is the first unit vector: the solution is the first
+    // row's cofactors over the determinant.
+    const std::array<Scalar, 3> cofactor{a[1][1] * a[2][2] - a[1][2] * a[2][1],
+                                         a[1][2] * a[2][0] - a[1][0] * a[2][2],
+                                         a[1][0] * a[2][1] - a[1][1] * a[2][0]};
+    const Scalar det = a[0][0] * cofactor[0] + a[0][1] * cofactor[1] + a[0][2] * cofactor[2];
+    if (!(std::abs(det) > Scalar{0})) {
+        return std::nullopt;
+    }
+    std::array<Scalar, 3> rates{};
+    for (int p = 0; p < 3; ++p) {
+        rates[p] = cofactor[p] / det;
+        if (!std::isfinite(rates[p]) || rates[p] < Scalar{0}) {
+            return std::nullopt;
+        }
+    }
+    return rates;
+}
+
+template <typename T, typename Scalar>
+std::pair<T, T> getLookupFractions(const VFPProdTable& table,
+                                   const T& aqua,
+                                   const T& liquid,
+                                   const T& vapour,
+                                   const Scalar explicit_wfr,
+                                   const Scalar explicit_gfr,
+                                   const bool use_vfpexplicit,
+                                   const bool blend)
+{
+    T wfr = getWFR(table, aqua, liquid, vapour);
+    T gfr = getGFR(table, aqua, liquid, vapour);
+    const auto use_explicit = [&]() {
+        wfr = explicit_wfr;
+        gfr = explicit_gfr;
+        return std::pair<T, T>{wfr, gfr};
+    };
+    // flo is negative for producers in OPM, positive along the table's axis.
+    const T flo = getFlo(table, aqua, liquid, vapour);
+    if (use_vfpexplicit) {
+        return use_explicit();
+    }
+    if (!blend) {
+        return (-flo < table.getFloAxis().front()) ? use_explicit() : std::pair<T, T>{wfr, gfr};
+    }
+    const Scalar flo_min = table.getFloAxis().front();
+    if (!(flo_min > Scalar{0})) {
+        return (-flo > Scalar{0}) ? std::pair<T, T>{wfr, gfr} : use_explicit();
+    }
+    if (!(-flo < flo_min)) {
+        return {wfr, gfr};
+    }
+    if (!(-flo > Scalar{0})) {
+        return use_explicit();
+    }
+    const auto rates = getRatesOfFractions(table, explicit_wfr, explicit_gfr);
+    if (!rates.has_value()) {
+        return use_explicit();
+    }
+    // Per unit FLO, the flow's own composition with share s mixed with the
+    // explicit one with share 1 - s, where s rises as a smoothstep in
+    // x = FLO / (first FLO value) from 0 to 1. Its zero slope at x = 0 keeps
+    // the composition's derivative there zero, as the explicit fractions'
+    // own is; a linear share would couple a branch without flow to its wells
+    // through (own - explicit) / first FLO value, which the nearly singular
+    // rows of wells at their shut-in pressure amplify into Newton steps the
+    // wrong way. The own rates enter as s / FLO = x (3 - 2x) / (first FLO
+    // value) times themselves, which stays bounded as the flow vanishes.
+    const T x = -flo / flo_min;
+    const T s = x * x * (Scalar{3} - Scalar{2} * x);
+    const T k = x * (Scalar{3} - Scalar{2} * x) / flo_min;
+    // Production is negative, so the explicit part enters with a minus sign.
+    const T a = aqua * k - (Scalar{1} - s) * (*rates)[0];
+    const T l = liquid * k - (Scalar{1} - s) * (*rates)[1];
+    const T v = vapour * k - (Scalar{1} - s) * (*rates)[2];
+    return {getWFR(table, a, l, v), getGFR(table, a, l, v)};
+}
+
 template <typename T>
 const T& getTable(const std::map<int, std::reference_wrapper<const T>>& tables, int table_id)
 {
@@ -1022,9 +1121,19 @@ getTable(const std::map<int, std::reference_wrapper<const VFPProdTable>>&, int);
            const __VA_ARGS__&, const __VA_ARGS__&); \
     template __VA_ARGS__                            \
     getWFR(const VFPProdTable&, const __VA_ARGS__&, \
-           const __VA_ARGS__&, const __VA_ARGS__&);
+           const __VA_ARGS__&, const __VA_ARGS__&); \
+    template std::pair<__VA_ARGS__, __VA_ARGS__>    \
+    getLookupFractions(const VFPProdTable&,         \
+                       const __VA_ARGS__&,          \
+                       const __VA_ARGS__&,          \
+                       const __VA_ARGS__&,          \
+                       const MathToolbox<__VA_ARGS__>::Scalar, \
+                       const MathToolbox<__VA_ARGS__>::Scalar, \
+                       const bool, const bool);
 
 #define INSTANTIATE_TYPE(T)                      \
+    template std::optional<std::array<T, 3>>     \
+    getRatesOfFractions(const VFPProdTable&, const T, const T); \
     INSTANTIATE(T)                               \
     INSTANTIATE(DenseAd::Evaluation<T, -1, 4u>)  \
     INSTANTIATE(DenseAd::Evaluation<T, -1, 5u>)  \

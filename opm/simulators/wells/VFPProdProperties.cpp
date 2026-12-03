@@ -46,12 +46,8 @@ thp(const int    table_id,
     const VFPProdTable& table = detail::getTable(m_tables, table_id);
 
     Scalar flo = detail::getFlo(table, aqua, liquid, vapour);
-    Scalar wfr = detail::getWFR(table, aqua, liquid, vapour);
-    Scalar gfr = detail::getGFR(table, aqua, liquid, vapour);
-    if (use_expvfp || -flo < table.getFloAxis().front()) {
-        wfr = explicit_wfr;
-        gfr = explicit_gfr;
-    }
+    const auto [wfr, gfr] = detail::getLookupFractions(table, aqua, liquid, vapour, explicit_wfr,
+                                                       explicit_gfr, use_expvfp, /*blend*/ false);
 
     const std::vector<double> thp_array = table.getTHPAxis();
     const auto nthp = thp_array.size();
@@ -105,19 +101,17 @@ bhp_with_slope_limit(const int    table_id,
                      const Scalar explicit_wfr,
                      const Scalar explicit_gfr,
                      const bool   use_expvfp,
+                     const bool   blend,
                      const Scalar max_slope) const
 {
     const VFPProdTable& table = detail::getTable(m_tables, table_id);
 
     // Same interpolation variables bhp() itself finds, kept deliberately
-    // identical so that an Unflattened result is bit for bit bhp()'s own.
-    Scalar flo = detail::getFlo(table, aqua, liquid, vapour);
-    Scalar wfr = detail::getWFR(table, aqua, liquid, vapour);
-    Scalar gfr = detail::getGFR(table, aqua, liquid, vapour);
-    if (use_expvfp || -flo < table.getFloAxis().front()) {
-        wfr = explicit_wfr;
-        gfr = explicit_gfr;
-    }
+    // identical so that an Unflattened result is bit for bit bhp()'s own
+    // (without blend).
+    const Scalar flo = detail::getFlo(table, aqua, liquid, vapour);
+    const auto [wfr, gfr] = detail::getLookupFractions(table, aqua, liquid, vapour, explicit_wfr,
+                                                       explicit_gfr, use_expvfp, blend);
 
     // flo is negative for producers in OPM, positive along the table's axis.
     const auto flo_i = VFPHelpers<Scalar>::findInterpData(-flo, table.getFloAxis());
@@ -214,12 +208,8 @@ bhp(const int       table_id,
 
     //Find interpolation variables
     EvalWell flo = detail::getFlo(table, aqua, liquid, vapour);
-    EvalWell wfr = detail::getWFR(table, aqua, liquid, vapour);
-    EvalWell gfr = detail::getGFR(table, aqua, liquid, vapour);
-    if (use_expvfp || -flo.value() < table.getFloAxis().front()) {
-        wfr = explicit_wfr;
-        gfr = explicit_gfr;
-    }
+    const auto [wfr, gfr] = detail::getLookupFractions(table, aqua, liquid, vapour, explicit_wfr,
+                                                       explicit_gfr, use_expvfp, /*blend*/ false);
 
     //First, find the values to interpolate between
     //Value of FLO is negative in OPM for producers, but positive in VFP table
@@ -249,6 +239,7 @@ bhp_with_slope_limit(const int       table_id,
                      const Scalar    explicit_wfr,
                      const Scalar    explicit_gfr,
                      const bool      use_expvfp,
+                     const bool      blend,
                      const Scalar    max_slope,
                      detail::SlopeLimit* limit) const
 {
@@ -256,14 +247,10 @@ bhp_with_slope_limit(const int       table_id,
     const VFPProdTable& table = detail::getTable(m_tables, table_id);
     EvalWell bhp = 0.0 * aqua;
 
-    //Find interpolation variables -- identical to bhp()'s own
+    //Find interpolation variables -- identical to bhp()'s own (without blend)
     EvalWell flo = detail::getFlo(table, aqua, liquid, vapour);
-    EvalWell wfr = detail::getWFR(table, aqua, liquid, vapour);
-    EvalWell gfr = detail::getGFR(table, aqua, liquid, vapour);
-    if (use_expvfp || -flo.value() < table.getFloAxis().front()) {
-        wfr = explicit_wfr;
-        gfr = explicit_gfr;
-    }
+    const auto [wfr, gfr] = detail::getLookupFractions(table, aqua, liquid, vapour, explicit_wfr,
+                                                       explicit_gfr, use_expvfp, blend);
 
     //Value of FLO is negative in OPM for producers, but positive in VFP table
     const auto flo_i = VFPHelpers<Scalar>::findInterpData(-flo.value(), table.getFloAxis());
@@ -308,6 +295,7 @@ bhp_with_slope_limit(const int       table_id,
                                                const T ,           \
                                                const T ,           \
                                                const T ,           \
+                                               const bool,         \
                                                const bool,         \
                                                const T ,           \
                                                detail::SlopeLimit*) const;
