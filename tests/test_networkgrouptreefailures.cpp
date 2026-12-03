@@ -241,6 +241,23 @@ Built build(const Family& family, const Record& record, const Options& options)
             if (t[23] != "-") { w.fractions = std::array<double, 2>{num(23), num(24)}; }
             w.explicit_fractions = {num(25), num(26)};
             w.reference_q = three(27);
+            // The switching data, in dumps that have it (Well::group_node,
+            // group_guide_rate, own_limits).
+            if (t.size() > 32) {
+                w.group_node = std::stoi(t[30]);
+                w.group_guide_rate = num(31);
+                if (const int n = std::stoi(t[32]); n >= 0) {
+                    Sys::IndividualLimits lim;
+                    std::size_t i = 33;
+                    for (int k = 0; k < n; ++k, i += 2) {
+                        lim.rates.emplace_back(static_cast<::Opm::Well::ProducerCMode>(std::stoi(t[i])),
+                                               num(static_cast<int>(i) + 1));
+                    }
+                    lim.bhp = opt(static_cast<int>(i));
+                    lim.resv_coeff = three(static_cast<int>(i) + 1);
+                    w.own_limits = lim;
+                }
+            }
             b.system.addWell(w);
         } else if (t[0] == "active") {
             Sys::ActiveNode a;

@@ -484,6 +484,20 @@ protected:
                                 const int reportStepIdx,
                                 const ProdGroupTreeBalancer::Tree<Scalar>& balancedTree) const;
 
+    /// What the categorization check compares wells against and per-well
+    /// switching will use (GroupTreeSystem::setSwitchingData()): each well's
+    /// own limits from the schedule, and its guide rate in an Active node's
+    /// mode where it is available for group control. guide_rate refers to
+    /// \p balancedTree: use it while that is alive.
+    struct GroupTreeSwitchingData
+    {
+        std::unordered_map<std::string, typename NetworkSolve::GroupTreeSystem<Scalar>::IndividualLimits> limits;
+        std::function<std::optional<Scalar>(const std::string&, Well::ProducerCMode)> guide_rate;
+    };
+    GroupTreeSwitchingData groupTreeSwitchingData(const NetworkSolve::GroupTreeSystem<Scalar>& system,
+                                                  const int reportStepIdx,
+                                                  const ProdGroupTreeBalancer::Tree<Scalar>& balancedTree) const;
+
     bool group_tree_solver_ = false;
     std::optional<ProdGroupTreeBalancer::Tree<Scalar>> balanced_group_tree_;
     bool analytic_jacobian_ = false;

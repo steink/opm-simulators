@@ -771,6 +771,10 @@ solveGroupTree(const Network::ExtNetwork& network,
     system.setNodeFallbackFromWells(node_fallback_from_wells_);
     system.setNodeFractionBlend(node_fraction_blend_);
     system.setFlattening(envelope_flattening_ ? detail::Flattening::Envelope : detail::Flattening::Interval);
+    {
+        const auto data = groupTreeSwitchingData(system, reportStepIdx, balancedTree);
+        system.setSwitchingData(data.limits, data.guide_rate);
+    }
     system.finalize();
 
     std::vector<Scalar> guess(system.numNodes());
@@ -946,25 +950,21 @@ solveGroupTree(const Network::ExtNetwork& network,
 }
 
 template<typename Scalar, typename IndexTraits>
-bool BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::
-logCategorizationCheck(const GroupTreeSolve& solved,
+typename BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::GroupTreeSwitchingData
+BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::
+groupTreeSwitchingData(const NetworkSolve::GroupTreeSystem<Scalar>& system,
                        const int reportStepIdx,
                        const ProdGroupTreeBalancer::Tree<Scalar>& balancedTree) const
 {
     using Sys = NetworkSolve::GroupTreeSystem<Scalar>;
-    using Issue = typename Sys::CategorizationIssue;
     using CMode = Well::ProducerCMode;
-    // The solve and everything checked against are the same on every rank,
-    // and so is the verdict; it is logged once.
     const auto& schedule = well_model_.schedule();
     const auto& summary_state = well_model_.summaryState();
-    const auto& system = solved.system;
-    const auto& result = solved.result;
-    const typename Sys::CategorizationTolerance tol{};
 
     // The wells' own limits from the schedule (not their THP limit, which in
     // the network is the node pressure); RESV with the balancer's coefficients.
-    std::unordered_map<std::string, typename Sys::IndividualLimits> limits;
+    GroupTreeSwitchingData data;
+    auto& limits = data.limits;
     for (const auto& w : system.wells()) {
         if (!schedule.hasWell(w.name, reportStepIdx)) {
             continue;   // a satellite group
@@ -994,10 +994,12 @@ logCategorizationCheck(const GroupTreeSolve& solved,
         limits.emplace(w.name, std::move(lim));
     }
 
-    // A THP well's guide rate in an Active group's mode, as the balancer
-    // looks it up for the group-controlled wells (extractFlatNetworkInput()).
+    // A well's guide rate in an Active group's mode where it is available for
+    // group control, as the balancer looks it up for the group-controlled
+    // wells (extractFlatNetworkInput()).
     const auto& guide_rate = well_model_.guideRate();
-    const auto guideRateOf = [&](const std::string& name, const CMode mode) -> std::optional<Scalar> {
+    data.guide_rate = [&guide_rate, &balancedTree](const std::string& name,
+                                                   const CMode mode) -> std::optional<Scalar> {
         const auto t = balancedTree.find(name);
         if (t == balancedTree.end() || !t->second.availableForGroupControl
             || !(guide_rate.has(name) || guide_rate.hasPotentials(name))) {
@@ -1019,7 +1021,26 @@ logCategorizationCheck(const GroupTreeSolve& solved,
         return g > Scalar{0} ? std::optional<Scalar>(g) : std::nullopt;
     };
 
-    auto issues = system.checkCategorization(result, limits, guideRateOf, tol);
+    return data;
+}
+
+template<typename Scalar, typename IndexTraits>
+bool BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::
+logCategorizationCheck(const GroupTreeSolve& solved,
+                       const int reportStepIdx,
+                       const ProdGroupTreeBalancer::Tree<Scalar>& balancedTree) const
+{
+    using Sys = NetworkSolve::GroupTreeSystem<Scalar>;
+    using Issue = typename Sys::CategorizationIssue;
+    using CMode = Well::ProducerCMode;
+    // The solve and everything checked against are the same on every rank,
+    // and so is the verdict; it is logged once.
+    const auto& system = solved.system;
+    const auto& result = solved.result;
+    const typename Sys::CategorizationTolerance tol{};
+
+    const auto data = groupTreeSwitchingData(system, reportStepIdx, balancedTree);
+    auto issues = system.checkCategorization(result, data.limits, data.guide_rate, tol);
 
     // Pass-through groups (in the balancer nothing of their own binds)
     // against their own limits: the network's rates for the wells in this

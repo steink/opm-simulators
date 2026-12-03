@@ -47,7 +47,7 @@ namespace Opm::NetworkSolve {
 /// individually limited, or on THP, once per outer iterate; this system has
 /// no active-set state of its own at all -- updateControls() never moves
 /// anything -- it just assembles and solves the resulting smooth system for
-/// node pressures (and, for THP wells, bhp).
+/// node pressures, lambdas and the bhps of the THP and group-controlled wells.
 ///
 /// First version: "unproblematic" wells only, i.e. no stopped-well trial IPR
 /// (Part 1b) yet. Lift-cliff handling (Part 3) is opt-in per Thp well: one
@@ -59,7 +59,9 @@ namespace Opm::NetworkSolve {
 ///             binds) -- no unknown of its own at all.
 ///  - Group:   tied to an Active node's own lambda, q_target_mode = guideRate
 ///             * lambda (see ProdGroupTreeBalancer::FlatWellShare for why
-///             guideRate and efficiency have to stay separate here).
+///             guideRate and efficiency have to stay separate here). Its bhp
+///             is an unknown, on a row linear in it and lambda
+///             (groupWellResidualRow()).
 ///  - Thp:     its own bhp is a genuine unknown, tied to the network node's
 ///             pressure (its thp) via the real tubing curve.
 /// One lambda unknown per Active node (see the plan's fill-in note: this is
@@ -75,6 +77,17 @@ public:
     static constexpr int kOil = 0, kWater = 1, kGas = 2;   // ProdGroupTreeBalancer's order
 
     enum class WellKind { Pinned, Group, Thp };
+
+    /// A well's own limits (checkCategorization(), Well::own_limits), in SI
+    /// units.
+    struct IndividualLimits
+    {
+        /// Its rate limits: the mode (ORAT, WRAT, GRAT, LRAT or RESV) and
+        /// the limit, production positive.
+        std::vector<std::pair<::Opm::Well::ProducerCMode, Scalar>> rates;
+        std::array<Scalar, NP> resv_coeff{};   // for a RESV limit
+        std::optional<Scalar> bhp;             // its BHP limit
+    };
 
     struct Well
     {
@@ -154,6 +167,17 @@ public:
         // Rates (positive, [oil, water, gas]) that stand for this well when a
         // node's fallback fractions are mixed from its wells -- see finalize().
         std::array<Scalar, NP> reference_q{};
+
+        // For switching a well between group share, THP and its own limits
+        // inside the solve (per_well_switching.md), set by
+        // setSwitchingData(); not used by the solve yet. Its own limits
+        // (unset: none known), and, for a well available for group control
+        // under an Active node, that node (index into activeNodes_, -1: none)
+        // and its guide rate in the node's mode. A Group well's are its
+        // active_node and guide_rate.
+        std::optional<IndividualLimits> own_limits;
+        int group_node = -1;
+        Scalar group_guide_rate = 0;
     };
 
     /// One Active node from ProdGroupTreeBalancer::extractFlatNetworkInput():
@@ -246,6 +270,41 @@ public:
     /// than their limit: per FLO interval (default) or as the continuous lower
     /// envelope (detail::Flattening).
     void setFlattening(const detail::Flattening flattening) { flattening_ = flattening; }
+
+    /// The data per-well switching needs (Well::own_limits, group_node,
+    /// group_guide_rate), after the wells and Active nodes are in place:
+    /// \p limits by well name, and \p guideRate a well's guide rate in an
+    /// Active node's mode, nullopt if it has none or is not available for
+    /// group control. A Group well follows its own Active node; any other
+    /// well with a network node follows the Active node it is a member of,
+    /// if guideRate gives it a guide rate there.
+    void setSwitchingData(const std::unordered_map<std::string, IndividualLimits>& limits,
+                          const std::function<std::optional<Scalar>(const std::string&,
+                                                                    ::Opm::Well::ProducerCMode)>& guideRate)
+    {
+        for (auto& well : wells_) {
+            const auto it = limits.find(well.name);
+            well.own_limits = (it != limits.end()) ? std::optional<IndividualLimits>(it->second) : std::nullopt;
+            well.group_node = -1;
+            well.group_guide_rate = Scalar{0};
+            if (well.kind == WellKind::Group) {
+                well.group_node = well.active_node;
+                well.group_guide_rate = well.guide_rate;
+            }
+        }
+        for (int k = 0; k < numActiveNodes(); ++k) {
+            for (const auto& [w, eff] : activeNodes_[k].member_wells) {
+                auto& well = wells_[w];
+                if (well.node <= 0) {
+                    continue;   // a satellite group, not a well
+                }
+                if (const auto g = guideRate(well.name, activeNodes_[k].mode)) {
+                    well.group_node = k;
+                    well.group_guide_rate = *g;
+                }
+            }
+        }
+    }
 
     /// Each node's (WFR, GFR) for the given well rates (e.g. a converged
     /// result's well_phase_rates), for nodes with a table whose flow is at
@@ -669,14 +728,21 @@ public:
         // search for them on every call.
         wells_at_.assign(nodes_.size(), {});
         children_.assign(nodes_.size(), {});
-        thp_col_.assign(wells_.size(), -1);
-        num_thp_ = 0;
+        // A bhp unknown per Thp well, then per Group well (its row ties it to
+        // its node's lambda: groupWellResidualRow()).
+        bhp_col_.assign(wells_.size(), -1);
+        num_bhp_ = 0;
         for (int w = 0; w < numWells(); ++w) {
             if (wells_[w].node > 0) {
                 wells_at_[wells_[w].node].push_back(w);
             }
             if (wells_[w].kind == WellKind::Thp) {
-                thp_col_[w] = numNodes() + numActiveLambdas() + num_thp_++;
+                bhp_col_[w] = numNodes() + numActiveLambdas() + num_bhp_++;
+            }
+        }
+        for (int w = 0; w < numWells(); ++w) {
+            if (wells_[w].kind == WellKind::Group) {
+                bhp_col_[w] = numNodes() + numActiveLambdas() + num_bhp_++;
             }
         }
         for (std::size_t c = 1; c < nodes_.size(); ++c) {
@@ -808,16 +874,6 @@ public:
             || slopeLimitedBhp(well, p, out.q).limit == detail::SlopeLimit::Unflattened;
         return out;
     }
-
-    /// A well's own limits, for checkCategorization(), in SI units.
-    struct IndividualLimits
-    {
-        /// Its rate limits: the mode (ORAT, WRAT, GRAT, LRAT or RESV) and
-        /// the limit, production positive.
-        std::vector<std::pair<::Opm::Well::ProducerCMode, Scalar>> rates;
-        std::array<Scalar, NP> resv_coeff{};   // for a RESV limit
-        std::optional<Scalar> bhp;             // its BHP limit
-    };
 
     /// One way a solution contradicts the categorization it was solved with
     /// (which well is on which branch of min(g*lambda, THP capacity, own
@@ -1387,11 +1443,11 @@ public:
         return worst;
     }
 
-    int size() const override { return numNodes() + numActiveLambdas() + numThpWells(); }
+    int size() const override { return numNodes() + numActiveLambdas() + num_bhp_; }
 
     Scalar columnScale(const int i) const override
     {
-        // Node pressures and thp-well bhps (everything but the middle
+        // Node pressures and well bhps (everything but the middle
         // numActiveLambdas() entries) are bar-scale. A lambda is dimensionless
         // -- guideRate is rate-valued (GuideRate::get() falls back to raw
         // potentials, in the same units as a rate), so target/sum(guideRate)
@@ -1427,8 +1483,11 @@ public:
                 // shut-in (rate 0); a flowing well at the node pressure guess,
                 // as before (a low bhp, a high rate).
                 const auto& well = wells_[w];
-                x[thpBhpIdx(w)] = well.start_bhp > Scalar{0} ? std::min(well.start_bhp, well.bhp_shutin)
+                x[bhpIdx(w)] = well.start_bhp > Scalar{0} ? std::min(well.start_bhp, well.bhp_shutin)
                     : (well.reopen_candidate ? well.bhp_shutin : node_pressure_guess[well.node - 1]);
+            } else if (wells_[w].kind == WellKind::Group) {
+                // On its own row (groupWellResidualRow()) from the start.
+                x[bhpIdx(w)] = groupBhp(w, x);
             }
         }
         return x;
@@ -1442,15 +1501,9 @@ public:
         switch (well.kind) {
         case WellKind::Pinned:
             return well.fixed_q;
-        case WellKind::Group: {
-            const Scalar q_target_mode = well.guide_rate * x[lambdaIdx(well.active_node)];
-            const auto weights = phaseWeights(activeNodes_[well.active_node].mode,
-                                              activeNodes_[well.active_node].resv_coeff);
-            bhp = bhpFromTarget(well, weights, q_target_mode);
-            break;
-        }
+        case WellKind::Group:
         case WellKind::Thp:
-            bhp = x[thpBhpIdx(w)];
+            bhp = x[bhpIdx(w)];
             break;
         }
         std::array<Scalar, NP> q{};
@@ -1523,12 +1576,36 @@ public:
             r[lambdaIdx(k)] = (sum - a.target) / scale;
         }
 
-        // Thp-well rows -- see thpWellResidualRow() for what each one is.
+        // Thp-well rows -- see thpWellResidualRow() for what each one is --
+        // and Group-well rows (groupWellResidualRow()).
         for (int w = 0; w < numWells(); ++w) {
-            if (wells_[w].kind != WellKind::Thp) { continue; }
-            r[thpBhpIdx(w)] = thpWellResidualRow(w, x);
+            if (wells_[w].kind == WellKind::Thp) {
+                r[bhpIdx(w)] = thpWellResidualRow(w, x);
+            } else if (wells_[w].kind == WellKind::Group) {
+                r[bhpIdx(w)] = groupWellResidualRow(w, x);
+            }
         }
         return r;
+    }
+
+    /// A Group well's bhp against the bhp at which its IPR gives its share
+    /// of its Active node's target, guide_rate * lambda, measured in the
+    /// node's mode (groupBhp()). Linear in the bhp and lambda: a Newton step
+    /// keeps it satisfied once it is, and start() starts there, so the solve
+    /// takes the steps it would take with the bhp eliminated.
+    Scalar groupWellResidualRow(const int w, const State& x) const
+    {
+        return (x[bhpIdx(w)] - groupBhp(w, x)) / unit::barsa;
+    }
+
+    /// The bhp at which Group well \p w's IPR gives guide_rate * lambda in
+    /// its Active node's mode (bhpFromTarget()).
+    Scalar groupBhp(const int w, const State& x) const
+    {
+        const auto& well = wells_[w];
+        const auto& a = activeNodes_[well.active_node];
+        return bhpFromTarget(well, phaseWeights(a.mode, a.resv_coeff),
+                             well.guide_rate * x[lambdaIdx(well.active_node)]);
     }
 
     /// This well's own bhp against what the tubing table says it needs at
@@ -1545,7 +1622,7 @@ public:
     Scalar thpWellResidualRow(const int w, const State& x) const
     {
         const auto& well = wells_[w];
-        const Scalar bhp = x[thpBhpIdx(w)];
+        const Scalar bhp = x[bhpIdx(w)];
         if (thp_capped_[w]) {
             return (bhp - well.bhp_shutin) / unit::barsa;
         }
@@ -1622,6 +1699,23 @@ public:
             }
         }
 
+        // Group-well rows: (bhp - (g * lambda - A) / B) / bar, A and B the
+        // IPR projected on the node's mode (bhpFromTarget(), which gives 0
+        // where B is 0).
+        for (int w = 0; w < numWells(); ++w) {
+            const auto& well = wells_[w];
+            if (well.kind != WellKind::Group) {
+                continue;
+            }
+            const int row = bhpIdx(w);
+            J(row, row) += Scalar{1} / bar;
+            const auto& a = activeNodes_[well.active_node];
+            const Scalar B = projectOnMode(well.ipr_b, phaseWeights(a.mode, a.resv_coeff));
+            if (B != Scalar{0}) {
+                J(row, lambdaIdx(well.active_node)) -= well.guide_rate / B / bar;
+            }
+        }
+
         // Thp-well rows: (bhp - table~(p_node, q_w(bhp))) / bar, or the
         // shut-in pin (bhp - bhp_shutin) / bar while capped.
         for (int w = 0; w < numWells(); ++w) {
@@ -1629,7 +1723,7 @@ public:
             if (well.kind != WellKind::Thp) {
                 continue;
             }
-            const int row = thpBhpIdx(w);
+            const int row = bhpIdx(w);
             if (thp_capped_[w]) {
                 J(row, row) += Scalar{1} / bar;
                 continue;
@@ -1709,7 +1803,7 @@ public:
         for (int w = 0; w < numWells(); ++w) {
             const auto& well = wells_[w];
             if (well.kind != WellKind::Thp) { continue; }
-            const int idx = thpBhpIdx(w);
+            const int idx = bhpIdx(w);
             if (x[idx] + limited[idx] > well.bhp_shutin) {
                 limited[idx] = well.bhp_shutin - x[idx];
             }
@@ -1741,8 +1835,8 @@ public:
         State bhp(numWells(), Scalar{0});
         for (int w = 0; w < numWells(); ++w) {
             const auto& well = wells_[w];
-            if (well.kind == WellKind::Thp) {
-                bhp[w] = x[thpBhpIdx(w)];
+            if (well.kind == WellKind::Thp || well.kind == WellKind::Group) {
+                bhp[w] = x[bhpIdx(w)];
             } else {
                 // From the phase whose rate responds most to bhp (not oil
                 // as such: a gas well has none).
@@ -1758,7 +1852,6 @@ public:
     }
 
 private:
-    int numThpWells() const { return num_thp_; }
     int pIdx(const int node) const { return node - 1; }
     // Only ever called for a node with lambda_slot_[active_node] >= 0: the
     // only way to reach it is via a well in that node's own own_wells (the
@@ -1766,7 +1859,7 @@ private:
     // both of which are exactly the two places that only exist because
     // own_wells is non-empty.
     int lambdaIdx(const int active_node) const { return numNodes() + lambda_slot_[active_node]; }
-    int thpBhpIdx(const int w) const { return thp_col_[w]; }
+    int bhpIdx(const int w) const { return bhp_col_[w]; }   // Thp and Group wells
 
     /// Every node's (efficiency-scaled) inflow at x, bottom-up: its own wells'
     /// rates plus its children's flows. Index 0 (the terminal) is unused.
@@ -1847,17 +1940,10 @@ private:
         std::vector<Sparse> rate(wells_.size());
         for (int w = 0; w < numWells(); ++w) {
             const auto& well = wells_[w];
-            if (well.kind == WellKind::Group) {
-                // q_p = a_p + b_p * (g * lambda - A) / B, A and B the IPR
-                // projected on the node's mode (bhpFromTarget()).
-                const auto& a = activeNodes_[well.active_node];
-                const Scalar B = projectOnMode(well.ipr_b, phaseWeights(a.mode, a.resv_coeff));
-                if (B != Scalar{0}) {
-                    auto& d = rate[w][lambdaIdx(well.active_node)];
-                    for (int p = 0; p < NP; ++p) { d[p] = well.ipr_b[p] * well.guide_rate / B; }
-                }
-            } else if (well.kind == WellKind::Thp) {
-                rate[w][thpBhpIdx(w)] = well.ipr_b;
+            // q_p = a_p + b_p * bhp, for Thp and Group wells alike (a Group
+            // well's bhp is tied to its node's lambda by its own row).
+            if (well.kind == WellKind::Group || well.kind == WellKind::Thp) {
+                rate[w][bhpIdx(w)] = well.ipr_b;
             }
         }
 
@@ -2049,8 +2135,8 @@ private:
     // jacobian() uses (see buildRateDerivatives()).
     std::vector<std::vector<int>> wells_at_;
     std::vector<std::vector<int>> children_;
-    std::vector<int> thp_col_;
-    int num_thp_ = 0;
+    std::vector<int> bhp_col_;   // see bhpIdx()
+    int num_bhp_ = 0;
     std::vector<std::vector<std::pair<int, std::array<Scalar, NP>>>> node_flow_jac_;
     std::vector<std::vector<std::pair<int, Scalar>>> target_jac_;
     bool analytic_jacobian_ = false;

@@ -945,7 +945,7 @@ BOOST_FIXTURE_TEST_CASE(active_node_with_empty_own_wells_has_its_row_dropped, Fi
     // count would give.
     BOOST_CHECK_EQUAL(sys.numActiveNodes(), 2);
     BOOST_CHECK_EQUAL(sys.numActiveLambdas(), 1);
-    BOOST_CHECK_EQUAL(sys.size(), sys.numNodes() + sys.numActiveLambdas() + 1 /*one thp well*/);
+    BOOST_CHECK_EQUAL(sys.size(), sys.numNodes() + sys.numActiveLambdas() + 2 /*the bhps of one thp and one group well*/);
 
     const std::vector<double> guess{15.0 * unit::barsa};
     const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
@@ -961,6 +961,11 @@ BOOST_FIXTURE_TEST_CASE(active_node_with_empty_own_wells_has_its_row_dropped, Fi
     BOOST_CHECK(std::abs(gp1_oil - Tc) > 1.0 * m3d);
     // PLAT's row still holds, using GP1's actual (unenforced) total.
     BOOST_CHECK_CLOSE(plat_oil + eff_child * gp1_oil, Tp, 1e-6);
+    // PLAT_WELL's bhp is an unknown of its own, on its IPR at its rate.
+    BOOST_REQUIRE_EQUAL(result.well_bhp.size(), 2U);
+    BOOST_CHECK_CLOSE(result.well_bhp[1],
+                      (plat_oil - wp.ipr_a[GroupTreeSystem<double>::kOil]) / wp.ipr_b[GroupTreeSystem<double>::kOil],
+                      1e-8);
 
     // Node-pressure self-consistency, as in every other test.
     BOOST_REQUIRE_EQUAL(result.well_phase_rates.size(), 2U);
@@ -971,6 +976,67 @@ BOOST_FIXTURE_TEST_CASE(active_node_with_empty_own_wells_has_its_row_dropped, Fi
     const double expected_node_pressure = props.bhp(3, -q_node[1], -q_node[0], -q_node[2],
                                                     terminal, 0.0, 0.0, 0.0, false);
     BOOST_CHECK_CLOSE(result.node_pressure[1], expected_node_pressure, 1e-6);
+}
+
+// setSwitchingData(): a Group well follows its own Active node with its own
+// guide rate; a member follows the Active node it is a member of where the
+// guide-rate lookup gives it one there; own limits by name.
+BOOST_FIXTURE_TEST_CASE(switching_data_is_set_per_well, Fixture)
+{
+    using Sys = GroupTreeSystem<double>;
+    Sys sys(props);
+    sys.addNode(Node{"N1", /*parent=*/0, /*vfp_table=*/3, /*efficiency=*/1.0});
+    sys.setTerminalPressure(10.0 * unit::barsa);
+    const double m3d = unit::cubic(unit::meter) / unit::day;
+
+    Sys::ActiveNode plat;
+    plat.name = "PLAT";
+    plat.mode = Opm::Well::ProducerCMode::ORAT;
+    plat.target = 1000.0 * m3d;
+    const int plat_idx = sys.addActiveNode(plat);
+
+    const auto well = [&](const std::string& name, const Sys::WellKind kind) {
+        Sys::Well w;
+        w.name = name;
+        w.node = 1;
+        w.kind = kind;
+        w.vfp_table = 3;
+        w.ipr_b[Sys::kOil] = -500.0 * m3d / (50.0 * unit::barsa);
+        w.ipr_a[Sys::kOil] = 500.0 * m3d - w.ipr_b[Sys::kOil] * (20.0 * unit::barsa);
+        return w;
+    };
+    auto g = well("G1", Sys::WellKind::Group);
+    g.active_node = plat_idx;
+    g.guide_rate = 400.0 * m3d;
+    const int g_idx = sys.addWell(g);
+    const int t1_idx = sys.addWell(well("T1", Sys::WellKind::Thp));
+    const int t2_idx = sys.addWell(well("T2", Sys::WellKind::Thp));
+    sys.activeNode(plat_idx).own_wells.push_back(g_idx);
+    sys.activeNode(plat_idx).member_wells.emplace_back(t1_idx, 1.0);
+    sys.activeNode(plat_idx).member_wells.emplace_back(t2_idx, 1.0);
+
+    std::unordered_map<std::string, Sys::IndividualLimits> limits;
+    limits["T1"].rates.emplace_back(Opm::Well::ProducerCMode::ORAT, 500.0 * m3d);
+    limits["T1"].bhp = 50.0 * unit::barsa;
+    const auto guideRate = [m3d](const std::string& name, const Opm::Well::ProducerCMode mode) {
+        return (name == "T1" && mode == Opm::Well::ProducerCMode::ORAT) ? std::optional<double>(300.0 * m3d)
+                                                                         : std::nullopt;
+    };
+    sys.setSwitchingData(limits, guideRate);
+    sys.finalize();
+
+    const auto& w = sys.wells();
+    BOOST_CHECK_EQUAL(w[g_idx].group_node, plat_idx);
+    BOOST_CHECK_CLOSE(w[g_idx].group_guide_rate, 400.0 * m3d, 1e-12);
+    BOOST_CHECK(!w[g_idx].own_limits.has_value());
+    BOOST_CHECK_EQUAL(w[t1_idx].group_node, plat_idx);
+    BOOST_CHECK_CLOSE(w[t1_idx].group_guide_rate, 300.0 * m3d, 1e-12);
+    BOOST_REQUIRE(w[t1_idx].own_limits.has_value());
+    BOOST_REQUIRE_EQUAL(w[t1_idx].own_limits->rates.size(), 1U);
+    BOOST_CHECK_CLOSE(w[t1_idx].own_limits->rates[0].second, 500.0 * m3d, 1e-12);
+    BOOST_CHECK_CLOSE(*w[t1_idx].own_limits->bhp, 50.0 * unit::barsa, 1e-12);
+    BOOST_CHECK_EQUAL(w[t2_idx].group_node, -1);
+    BOOST_CHECK(!w[t2_idx].own_limits.has_value());
 }
 
 // Coverage for member_wells holding a Pinned well, not just a Thp one -- every
