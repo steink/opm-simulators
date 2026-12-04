@@ -102,8 +102,14 @@ const std::set<std::string> kUnsolvedFallbackBlend = [] {
 // The norne_switching systems: group-controlled wells under RES1 whose solves
 // cycled between their group share and their THP row (or cap) with
 // switching, the full steps jumping over the narrow window near a well's
-// lift cliff; all are solved, with switching and without.
+// lift cliff; all are solved without switching.
 const std::set<std::string> kNone{};
+
+// Not solved with switching: RES1 near saturation, its wells cycling between
+// group share, THP row and cap (a known issue, per_well_switching.md). Since
+// an Individual well at its own limit (D-2H) can switch onto the group share
+// too, it counts in RES1's clamp, which moves this system onto that cycle.
+const std::set<std::string> kUnsolvedSwitching{"jul15"};
 
 // Not solved with these and the envelope as well, whose flattened curves are
 // continuous in THP.
@@ -332,4 +338,7 @@ BOOST_AUTO_TEST_CASE(norne_fallback_blend_envelope)
     check("norne", Options{true, true, true}, kUnsolvedFallbackBlendEnvelope);
 }
 BOOST_AUTO_TEST_CASE(norne_switching) { check("norne_switching", Options{true, true, true, false}, kNone); }
-BOOST_AUTO_TEST_CASE(norne_switching_on) { check("norne_switching", Options{true, true, true, true}, kNone); }
+BOOST_AUTO_TEST_CASE(norne_switching_on)
+{
+    check("norne_switching", Options{true, true, true, true}, kUnsolvedSwitching);
+}

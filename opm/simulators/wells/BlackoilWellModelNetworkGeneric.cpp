@@ -1256,6 +1256,7 @@ groupTreeProductionSolution(const Network::ExtNetwork& network,
     out.consistent = solved->consistent;
     if (out.converged) {
         out.allocations = solved->system.groupAllocations(solved->result);
+        out.well_controls = solved->system.switchedControls();
         for (int w = 0; w < solved->system.numWells(); ++w) {
             out.well_rates.emplace_back(solved->system.wells()[w].name, solved->result.well_phase_rates[w]);
         }
@@ -1324,16 +1325,39 @@ commitGroupTreeAllocations(const int reportStepIdx, DeferredLogger& deferred_log
         for (const auto& [name, rate] : alloc.wells) {
             commit(name, rate, /*onto_group=*/false);
         }
-        for (const auto& [name, rate] : alloc.thp_wells_on_share) {
+        for (const auto& [name, rate] : alloc.individual_wells_on_share) {
             commit(name, rate, /*onto_group=*/true);
         }
     }
-    if (committed == 0 && kept.empty()) {
+    // The switchable wells on their THP row or their own limits take the
+    // control that stands for (those on their group share took GRUP above).
+    // WellProducerCMode2String() throws for CMODE_UNDEFINED.
+    const auto modeName = [](const Well::ProducerCMode m) {
+        return m == Well::ProducerCMode::CMODE_UNDEFINED ? std::string("none")
+                                                         : WellProducerCMode2String(m);
+    };
+    std::vector<std::string> switched;
+    for (const auto& [name, cmode] : this->group_tree_well_controls_) {
+        if (cmode == Well::ProducerCMode::GRUP || !well_state.has(name)) {
+            continue;
+        }
+        auto& ws = well_state.well(name);
+        if (ws.production_cmode == cmode) {
+            continue;
+        }
+        switched.push_back(fmt::format("{} {} -> {}", name, modeName(ws.production_cmode),
+                                       modeName(cmode)));
+        ws.production_cmode = cmode;
+    }
+    if (committed == 0 && kept.empty() && switched.empty()) {
         return;
     }
     deferred_logger.debug(fmt::format(
-        "GroupTreeCommit at report step {}: {} well(s) take the network's allocation{}{}{}",
+        "GroupTreeCommit at report step {}: {} well(s) take the network's allocation{}{}{}{}",
         reportStepIdx, committed,
+        switched.empty() ? std::string{}
+                         : fmt::format("; switched to THP or own limit: {}",
+                                       fmt::join(switched, ", ")),
         onto_share.empty() ? std::string{}
                            : fmt::format("; THP well(s) onto their group share: {}",
                                          fmt::join(onto_share, ", ")),
@@ -1493,6 +1517,7 @@ updatePressures(const int reportStepIdx,
         NetworkPressures result;
         if (network.domain == details::NetworkDomain::Production) {
             this->group_tree_allocations_.clear();
+            this->group_tree_well_controls_.clear();
             this->last_group_tree_update_ = {};
             this->last_group_tree_update_.all_converged
                 = this->group_tree_solver_ && this->balanced_group_tree_.has_value();
@@ -1522,6 +1547,9 @@ updatePressures(const int reportStepIdx,
                     }
                     for (auto& alloc : solved->allocations) {
                         this->group_tree_allocations_.push_back(std::move(alloc));
+                    }
+                    for (auto& control : solved->well_controls) {
+                        this->group_tree_well_controls_.push_back(std::move(control));
                     }
                     update.consistent = update.consistent && solved->consistent;
                     for (const auto& [name, rates] : solved->well_rates) {

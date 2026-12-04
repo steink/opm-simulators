@@ -287,9 +287,11 @@ public:
     /// group-controlled takes the network's allocation (guide rate x lambda,
     /// in its Active group's mode) as its group target, so that its own solve
     /// lands where the network put it. Its THP limit is already that solve's
-    /// node pressure. A THP well the solve switched onto its group share
-    /// (--group-tree-well-switching) becomes group-controlled (GRUP) at its
-    /// allocation. An Active group with a negative lambda keeps the
+    /// node pressure. With --group-tree-well-switching, each switchable well
+    /// takes the control its branch stands for: an individually controlled
+    /// well on its group share becomes group-controlled (GRUP) at its
+    /// allocation; a well on its THP row THP, on its own limits the limit
+    /// that binds. An Active group with a negative lambda keeps the
     /// balancer's targets (no allocation to commit), and so does a well whose
     /// target is not for that group and mode. Logged at debug level.
     void commitGroupTreeAllocations(const int reportStepIdx, DeferredLogger& deferred_logger);
@@ -423,6 +425,8 @@ protected:
     struct GroupTreeProductionSolution {
         std::map<std::string, Scalar> node_pressures;
         std::vector<typename NetworkSolve::GroupTreeSystem<Scalar>::GroupAllocation> allocations;
+        /// The switchable wells' controls (GroupTreeSystem::switchedControls()).
+        std::vector<std::pair<std::string, Well::ProducerCMode>> well_controls;
         bool converged = false;
         bool consistent = false;   // the categorization check found nothing
         /// Each well's own rates, [oil, water, gas], positive.
@@ -439,6 +443,8 @@ protected:
     /// production updatePressures(), whose node pressures the wells have as
     /// THP limits (see commitGroupTreeAllocations()).
     std::vector<typename NetworkSolve::GroupTreeSystem<Scalar>::GroupAllocation> group_tree_allocations_;
+    /// And their switchable wells' controls (GroupTreeProductionSolution::well_controls).
+    std::vector<std::pair<std::string, Well::ProducerCMode>> group_tree_well_controls_;
     /// See lastGroupTreeUpdate().
     GroupTreeUpdate last_group_tree_update_;
 

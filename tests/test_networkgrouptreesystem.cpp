@@ -1073,23 +1073,66 @@ struct SwitchingCase
         w.ipr_a[Sys::kOil] = pi_m3d_per_bar * m3d * shutin_bar;
         return w;
     }
-    int groupWell(const std::string& name, const double guide_m3d, const double pi, const double shutin)
+    // An own ORAT limit (m3/d), and the BHP limit every producer has (1 bar).
+    static Sys::IndividualLimits oratLimit(const double orat_m3d)
+    {
+        Sys::IndividualLimits lim;
+        lim.rates.emplace_back(Opm::Well::ProducerCMode::ORAT, orat_m3d * m3d);
+        lim.bhp = 1.0 * unit::barsa;
+        return lim;
+    }
+    int groupWell(const std::string& name, const double guide_m3d, const double pi,
+                  const double shutin, const std::optional<double> orat_limit_m3d = std::nullopt)
     {
         auto w = well(name, Sys::WellKind::Group, pi, shutin);
         w.active_node = node;
         w.guide_rate = guide_m3d * m3d;
+        if (orat_limit_m3d.has_value()) {
+            w.own_limits = oratLimit(*orat_limit_m3d);
+        }
         const int idx = sys.addWell(w);
         sys.activeNode(node).own_wells.push_back(idx);
         return idx;
     }
-    int thpMember(const std::string& name, const double guide_m3d, const double pi, const double shutin)
+    int thpMember(const std::string& name, const double guide_m3d, const double pi,
+                  const double shutin, const std::optional<double> orat_limit_m3d = std::nullopt)
     {
         auto w = well(name, Sys::WellKind::Thp, pi, shutin);
         w.group_node = node;
         w.group_guide_rate = guide_m3d * m3d;
+        if (orat_limit_m3d.has_value()) {
+            w.own_limits = oratLimit(*orat_limit_m3d);
+        }
         const int idx = sys.addWell(w);
         sys.activeNode(node).member_wells.emplace_back(idx, 1.0);
         return idx;
+    }
+    // An Individual well at its own ORAT limit (the balancer's rate), with a
+    // network THP; available for group control with guide rate guide_m3d,
+    // unless that is 0.
+    int pinnedMember(const std::string& name, const double guide_m3d, const double pi,
+                     const double shutin, const double orat_limit_m3d)
+    {
+        auto w = well(name, Sys::WellKind::Pinned, pi, shutin);
+        w.fixed_q[Sys::kOil] = orat_limit_m3d * m3d;
+        w.own_limits = oratLimit(orat_limit_m3d);
+        if (guide_m3d > 0.0) {
+            w.group_node = node;
+            w.group_guide_rate = guide_m3d * m3d;
+        }
+        const int idx = sys.addWell(w);
+        sys.activeNode(node).member_wells.emplace_back(idx, 1.0);
+        return idx;
+    }
+    std::unordered_map<std::string, Sys::IndividualLimits> limits() const
+    {
+        std::unordered_map<std::string, Sys::IndividualLimits> out;
+        for (const auto& w : sys.wells()) {
+            if (w.own_limits.has_value()) {
+                out.emplace(w.name, *w.own_limits);
+            }
+        }
+        return out;
     }
 
     Sys sys;
@@ -1164,11 +1207,11 @@ BOOST_FIXTURE_TEST_CASE(thp_member_above_its_share_switches_to_its_group_share, 
     BOOST_REQUIRE(alloc.lambda.has_value());
     BOOST_REQUIRE_EQUAL(alloc.wells.size(), 1u);
     BOOST_CHECK_EQUAL(alloc.wells[0].first, "A");
-    BOOST_REQUIRE_EQUAL(alloc.thp_wells_on_share.size(), 1u);
-    BOOST_CHECK_EQUAL(alloc.thp_wells_on_share[0].first, "M");
-    BOOST_CHECK_CLOSE(alloc.thp_wells_on_share[0].second,
+    BOOST_REQUIRE_EQUAL(alloc.individual_wells_on_share.size(), 1u);
+    BOOST_CHECK_EQUAL(alloc.individual_wells_on_share[0].first, "M");
+    BOOST_CHECK_CLOSE(alloc.individual_wells_on_share[0].second,
                       300.0 * SwitchingCase::m3d * *alloc.lambda, 1e-6);
-    BOOST_CHECK_CLOSE(alloc.thp_wells_on_share[0].second, 300.0 * SwitchingCase::m3d, 1e-6);
+    BOOST_CHECK_CLOSE(alloc.individual_wells_on_share[0].second, 300.0 * SwitchingCase::m3d, 1e-6);
 
     // Without switching the THP well stays on its THP row: nothing on the share.
     SwitchingCase off(props, 600.0);
@@ -1180,7 +1223,168 @@ BOOST_FIXTURE_TEST_CASE(thp_member_above_its_share_switches_to_its_group_share, 
     BOOST_REQUIRE(result_off.converged);
     const auto allocations_off = sys_off.groupAllocations(result_off);
     BOOST_REQUIRE_EQUAL(allocations_off.size(), 1u);
-    BOOST_CHECK(allocations_off.front().thp_wells_on_share.empty());
+    BOOST_CHECK(allocations_off.front().individual_wells_on_share.empty());
+}
+
+namespace {
+
+std::optional<double> noGuideRate(const std::string&, Opm::Well::ProducerCMode)
+{
+    return std::nullopt;
+}
+
+// The control switchedControls() gives well \p name, if it switches.
+std::optional<Opm::Well::ProducerCMode> switchedControl(const GroupTreeSystem<double>& sys,
+                                                        const std::string& name)
+{
+    for (const auto& [n, mode] : sys.switchedControls()) {
+        if (n == name) {
+            return mode;
+        }
+    }
+    return std::nullopt;
+}
+
+bool hasIssueOf(const std::vector<GroupTreeSystem<double>::CategorizationIssue>& issues,
+                const GroupTreeSystem<double>::CategorizationIssue::Kind kind,
+                const std::string& name)
+{
+    return std::any_of(issues.begin(), issues.end(),
+                       [&](const auto& i) { return i.kind == kind && i.name == name; });
+}
+
+} // namespace
+
+// A THP well (not available for group control) whose THP rate is above its
+// own rate limit moves onto its own limits, at the limit; the
+// group-controlled well takes up the rest of the target. Without switching
+// it stays on its THP row, over its limit.
+BOOST_FIXTURE_TEST_CASE(thp_well_over_its_own_limit_switches_to_its_own_limits, Fixture)
+{
+    using Issue = GroupTreeSystem<double>::CategorizationIssue;
+    for (const bool switching : {false, true}) {
+        SwitchingCase c(props, 610.0);
+        const int a = c.groupWell("A", 300.0, 100.0, 100.0);
+        const int m = c.thpMember("M", 0.0, 20.0, 40.0, 173.0);   // lifts about 280 m3/d
+        c.sys.setWellSwitching(switching);
+        c.sys.finalize();
+        const std::vector<double> guess{20.0 * unit::barsa};
+        auto sys = c.sys;
+        const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+        BOOST_REQUIRE(result.converged);
+        const double qa = result.well_phase_rates[a][SwitchingCase::Sys::kOil];
+        const double qm = result.well_phase_rates[m][SwitchingCase::Sys::kOil];
+        BOOST_CHECK_CLOSE(qa + qm, 610.0 * SwitchingCase::m3d, 1e-6);
+        const auto issues = sys.checkCategorization(result, c.limits(), noGuideRate);
+        if (switching) {
+            BOOST_CHECK_EQUAL(sys.controlLetter(m), 'O');
+            BOOST_CHECK(switchedControl(sys, "M") == Opm::Well::ProducerCMode::ORAT);
+            BOOST_CHECK_CLOSE(qm, 173.0 * SwitchingCase::m3d, 1e-6);
+            BOOST_CHECK(issues.empty());
+            checkAnalyticJacobian(sys, guess, result);
+        } else {
+            BOOST_CHECK_EQUAL(sys.controlLetter(m), 'T');
+            BOOST_CHECK_GT(qm, 173.0 * SwitchingCase::m3d);
+            BOOST_CHECK(hasIssueOf(issues, Issue::Kind::OverLimit, "M"));
+        }
+    }
+}
+
+// A group-controlled well whose share is above its own rate limit moves
+// onto its own limits; the other takes up the rest of the target.
+BOOST_FIXTURE_TEST_CASE(group_well_over_its_own_limit_switches_to_its_own_limits, Fixture)
+{
+    using Issue = GroupTreeSystem<double>::CategorizationIssue;
+    for (const bool switching : {false, true}) {
+        SwitchingCase c(props, 900.0);
+        const int a = c.groupWell("A", 500.0, 100.0, 100.0);
+        const int b = c.groupWell("B", 500.0, 100.0, 100.0, 311.0);
+        c.sys.setWellSwitching(switching);
+        c.sys.finalize();
+        const std::vector<double> guess{20.0 * unit::barsa};
+        auto sys = c.sys;
+        const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+        BOOST_REQUIRE(result.converged);
+        const double qa = result.well_phase_rates[a][SwitchingCase::Sys::kOil];
+        const double qb = result.well_phase_rates[b][SwitchingCase::Sys::kOil];
+        BOOST_CHECK_CLOSE(qa + qb, 900.0 * SwitchingCase::m3d, 1e-6);
+        const auto issues = sys.checkCategorization(result, c.limits(), noGuideRate);
+        if (switching) {
+            BOOST_CHECK_EQUAL(sys.controlLetter(b), 'O');
+            BOOST_CHECK_EQUAL(sys.controlLetter(a), 'G');
+            BOOST_CHECK(switchedControl(sys, "B") == Opm::Well::ProducerCMode::ORAT);
+            BOOST_CHECK(switchedControl(sys, "A") == Opm::Well::ProducerCMode::GRUP);
+            BOOST_CHECK_CLOSE(qb, 311.0 * SwitchingCase::m3d, 1e-6);
+            BOOST_CHECK(issues.empty());
+            checkAnalyticJacobian(sys, guess, result);
+        } else {
+            BOOST_CHECK_CLOSE(qa, qb, 1e-6);
+            BOOST_CHECK(hasIssueOf(issues, Issue::Kind::OverLimit, "B"));
+        }
+    }
+}
+
+// An Individual well at its own limit (Pinned, the balancer's rate) above
+// what its tubing lifts at the node pressure moves to its THP row, at its
+// THP capacity. Without switching it stays at the limit, over its capacity.
+BOOST_FIXTURE_TEST_CASE(pinned_well_over_its_thp_capacity_switches_to_its_thp_row, Fixture)
+{
+    using Issue = GroupTreeSystem<double>::CategorizationIssue;
+    for (const bool switching : {false, true}) {
+        SwitchingCase c(props, 900.0);
+        const int a = c.groupWell("A", 500.0, 100.0, 100.0);
+        const int pw = c.pinnedMember("P", 0.0, 20.0, 40.0, 500.0);   // lifts about 280 m3/d
+        c.sys.setWellSwitching(switching);
+        c.sys.finalize();
+        const std::vector<double> guess{20.0 * unit::barsa};
+        auto sys = c.sys;
+        const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+        BOOST_REQUIRE(result.converged);
+        const double qa = result.well_phase_rates[a][SwitchingCase::Sys::kOil];
+        const double qp = result.well_phase_rates[pw][SwitchingCase::Sys::kOil];
+        BOOST_CHECK_CLOSE(qa + qp, 900.0 * SwitchingCase::m3d, 1e-6);
+        const auto issues = sys.checkCategorization(result, c.limits(), noGuideRate);
+        if (switching) {
+            BOOST_CHECK_EQUAL(sys.controlLetter(pw), 'T');
+            BOOST_CHECK(switchedControl(sys, "P") == Opm::Well::ProducerCMode::THP);
+            const auto cap = sys.capacityAtNodePressure(pw, result.node_pressure[1]);
+            BOOST_REQUIRE(cap.has_value());
+            BOOST_CHECK_CLOSE(qp, cap->q[SwitchingCase::Sys::kOil], 1e-4);
+            BOOST_CHECK_LT(qp, 500.0 * SwitchingCase::m3d);
+            BOOST_CHECK(issues.empty());
+            checkAnalyticJacobian(sys, guess, result);
+        } else {
+            BOOST_CHECK_EQUAL(sys.controlLetter(pw), 'P');
+            BOOST_CHECK(!switchedControl(sys, "P").has_value());
+            BOOST_CHECK_CLOSE(qp, 500.0 * SwitchingCase::m3d, 1e-8);
+            BOOST_CHECK(hasIssueOf(issues, Issue::Kind::PinnedOverCapacity, "P"));
+        }
+    }
+}
+
+// An Individual well at its own limit that is available for group control,
+// with a share below that limit, moves onto its group share; the allocation
+// lists it.
+BOOST_FIXTURE_TEST_CASE(pinned_well_below_its_limit_switches_to_its_group_share, Fixture)
+{
+    SwitchingCase c(props, 600.0);
+    const int a = c.groupWell("A", 300.0, 100.0, 100.0);
+    const int pw = c.pinnedMember("P", 300.0, 100.0, 100.0, 500.0);
+    c.sys.setWellSwitching(true);
+    c.sys.finalize();
+    const std::vector<double> guess{20.0 * unit::barsa};
+    auto sys = c.sys;
+    const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+    BOOST_REQUIRE(result.converged);
+    BOOST_CHECK_EQUAL(sys.controlLetter(pw), 'G');
+    const double share = 300.0 * SwitchingCase::m3d;
+    BOOST_CHECK_CLOSE(result.well_phase_rates[a][SwitchingCase::Sys::kOil], share, 1e-6);
+    BOOST_CHECK_CLOSE(result.well_phase_rates[pw][SwitchingCase::Sys::kOil], share, 1e-6);
+    checkAnalyticJacobian(sys, guess, result);
+    const auto allocations = sys.groupAllocations(result);
+    BOOST_REQUIRE_EQUAL(allocations.size(), 1u);
+    BOOST_REQUIRE_EQUAL(allocations.front().individual_wells_on_share.size(), 1u);
+    BOOST_CHECK_EQUAL(allocations.front().individual_wells_on_share[0].first, "P");
 }
 
 // A target the wells cannot meet: every one at its THP bound, lambda clamped
