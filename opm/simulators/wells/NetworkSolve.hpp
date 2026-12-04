@@ -145,6 +145,12 @@ public:
     /// predicts along it; 1 for none. A full step can jump over the narrow
     /// window between two controls' switching points and cycle between them.
     virtual Scalar stepToSwitch(const State& /*x*/, const State& /*dx*/) const { return Scalar{1}; }
+    /// True when residual() does not depend on the controls updateControls()
+    /// picked -- each control only selects jacobian()'s piece of a residual
+    /// that is continuous across the switches. Then a switch is no reason to
+    /// skip the globalisation, and an iterate within the tolerance is
+    /// converged whether or not a control moved there.
+    virtual bool continuousResidual() const { return false; }
 
     virtual State pressures(const State& x) const = 0;
     virtual State wellRates(const State& x) const = 0;
@@ -283,7 +289,7 @@ solve(Sys& system,
                 trace.erase(trace.begin());
             }
         }
-        if (worst < tolerance && !controls_moved) {
+        if (worst < tolerance && (!controls_moved || system.continuousResidual())) {
             Result<Scalar> done{true, it, system.pressures(x), system.wellRates(x), worst,
                                 false, {}, switches};
             done.well_phase_rates = system.wellPhaseRates(x);
@@ -337,10 +343,11 @@ solve(Sys& system,
                 d *= alpha;
             }
         }
-        // The residual jumps when a control switches, and that jump is not a
-        // failure to make progress. Letting a globalisation veto it stalls the
-        // active set instead of resolving it.
-        if (controls_moved) {
+        // The residual jumps when a control switches (unless it is continuous
+        // across the switches), and that jump is not a failure to make
+        // progress. Letting a globalisation veto it stalls the active set
+        // instead of resolving it.
+        if (controls_moved && !system.continuousResidual()) {
             for (int i = 0; i < n; ++i) {
                 x[i] += dx[i];
             }

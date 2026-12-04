@@ -318,6 +318,7 @@ public:
     void useNodeFallbackFromWells(const bool on) { node_fallback_from_wells_ = on; }
     void useEnvelopeFlattening(const bool on) { envelope_flattening_ = on; }
     void useWellSwitching(const bool on) { well_switching_ = on; }
+    void useContinuousRows(const bool on) { continuous_rows_ = on; }
     void useNetworkLineSearch(const bool on) { network_line_search_ = on; }
     /// Per local well, the hydrostatic correction its tubing table needs;
     /// computed on the typed side, where the well's density lives.
@@ -515,6 +516,7 @@ protected:
     bool node_fallback_from_wells_ = true;   // see GroupTreeSystem::setNodeFallbackFromWells()
     bool envelope_flattening_ = true;   // see GroupTreeSystem::setFlattening()
     bool well_switching_ = false;   // see GroupTreeSystem::setWellSwitching()
+    bool continuous_rows_ = false;   // see GroupTreeSystem::setContinuousRows()
     bool network_line_search_ = false;   // --group-tree-network-step=linesearch
     std::map<std::string, Scalar> well_vfp_dp_;
     /// Each production node's (WFR, GFR) at its last converged group-tree

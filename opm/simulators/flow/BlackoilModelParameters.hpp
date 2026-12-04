@@ -193,6 +193,7 @@ struct GroupTreeBranchFlattening { static constexpr bool value = true; };
 struct GroupTreeNodeFractionBlend { static constexpr bool value = true; };
 struct GroupTreeFlattening { static constexpr auto value = "envelope"; };
 struct GroupTreeWellSwitching { static constexpr bool value = true; };
+struct GroupTreeContinuousRows { static constexpr bool value = true; };
 struct GroupTreeNodeFallbackFromWells { static constexpr bool value = true; };
 struct GroupTreeNetworkStep { static constexpr auto value = "full"; };
 template<class Scalar>
@@ -492,6 +493,9 @@ public:
     /// Group-tree network solver: switch wells between their group share and
     /// their THP row inside the solve, with each group's lambda clamped.
     bool group_tree_well_switching_;
+    /// Group-tree network solver: every well row in bhp units, against the
+    /// binding one of the well's bounds (GroupTreeSystem::setContinuousRows()).
+    bool group_tree_continuous_rows_;
 
     /// Step control of the group-tree network Newton solve: "full" or
     /// "linesearch" (backtracking on the residual norm).

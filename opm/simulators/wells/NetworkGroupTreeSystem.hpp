@@ -304,6 +304,19 @@ public:
     /// finalize().
     void setWellSwitching(const bool on) { well_switching_ = on; }
 
+    /// Write every row with a THP branch in bhp units (per_well_switching.md,
+    /// C3): a well's row is bhp - max(b_G, b_T, b_O) over the branches it has,
+    /// b_T(p) its THP bound at its node's pressure, the root of its THP row
+    /// (thpBound(), the shut-in bhp where it cannot lift). The rows of
+    /// different branches no longer differ in slope (the THP row's
+    /// 1 - dT/dbhp, small on a flattened stretch), so the residual is
+    /// continuous across a switch and the same at every iterate whatever
+    /// branch updateControls() picked: that only selects jacobian()'s piece
+    /// (continuousResidual()). Each Active node's row is then the min/max
+    /// form of its clamp (groupPiece()) at the iterate.
+    void setContinuousRows(const bool on) { continuous_rows_ = on; }
+    bool continuousResidual() const override { return continuous_rows_; }
+
     /// The data per-well switching needs (Well::own_limits, group_node,
     /// group_guide_rate), after the wells and Active nodes are in place:
     /// \p limits by well name, and \p guideRate a well's guide rate in an
@@ -801,6 +814,7 @@ public:
             }
         }
         thp_capped_.assign(wells_.size(), false);
+        thp_bound_cache_.assign(wells_.size(), ThpBoundCache{});
         for (int w = 0; w < numWells(); ++w) {
             if (wells_[w].kind == WellKind::Thp || switchable_[w]) {
                 wells_[w].bhp_shutin = shutInBhp(wells_[w]);
@@ -1362,6 +1376,108 @@ private:
         return {bhp, q};
     }
 
+    /// Well \p w's THP bound at node pressure \p p (setContinuousRows()): the
+    /// root of its row on its slope-limited tubing curve, as
+    /// operatingPointAtThp() finds it, here by Newton within a bracket from
+    /// the last bound's bhp; its rates there (production positive), and the
+    /// bhp's derivative in p, dthp / (1 - dT/dbhp) by the implicit function
+    /// theorem on the row. Capped, where it cannot lift at p: the shut-in
+    /// bhp, rates and derivative zero.
+    struct ThpBound
+    {
+        Scalar bhp = 0;
+        std::array<Scalar, NP> q{};
+        Scalar dbhp_dp = 0;
+        bool capped = false;
+    };
+    ThpBound thpBound(const int w, const Scalar p) const
+    {
+        auto& cache = thp_bound_cache_[w];
+        if (cache.valid && cache.p == p) {
+            return cache.bound;
+        }
+        const auto& well = wells_[w];
+        const auto ratesAt = [&well](const Scalar bhp) {
+            std::array<Scalar, NP> q{};
+            for (int ph = 0; ph < NP; ++ph) { q[ph] = well.ipr_a[ph] + well.ipr_b[ph] * bhp; }
+            return q;
+        };
+        // The row bhp - (T~(p, q(bhp)) - dp_vfp), which rises with bhp on the
+        // slope-limited curve, its slope and its derivative in p.
+        struct Point { Scalar row; Scalar slope; Scalar dp; };
+        const auto at = [&](const Scalar bhp) {
+            const auto q = ratesAt(bhp);
+            const auto t = tableLookup(well.vfp_table, p, q, well.alq, well.ipr_slope_limit,
+                                       wellFractions(well, q));
+            const Scalar dtable_dbhp = t.dq[kOil] * well.ipr_b[kOil]
+                + t.dq[kWater] * well.ipr_b[kWater] + t.dq[kGas] * well.ipr_b[kGas];
+            return Point{bhp - (t.value - well.vfp_dp), Scalar{1} - dtable_dbhp, -t.dthp};
+        };
+        ThpBound out;
+        Scalar hi = well.bhp_shutin - Scalar{1e-3} * unit::barsa;
+        if (at(hi).row <= Scalar{0}) {
+            out.bhp = well.bhp_shutin;
+            out.capped = true;
+        } else {
+            // row(lo) <= 0 < row(hi) once lo is known; until then lo is the
+            // floor operatingPointAtThp() searches down to.
+            const Scalar floor = unit::barsa;
+            const Scalar tol = Scalar{1e-9} * unit::barsa;
+            Scalar lo = floor;
+            bool lo_known = false;
+            Scalar bhp = cache.valid ? std::clamp(cache.bound.bhp, floor, hi) : hi;
+            Point pt = at(bhp);
+            for (int it = 0; it < 100; ++it) {
+                (pt.row > Scalar{0} ? hi : lo) = bhp;
+                lo_known = lo_known || !(pt.row > Scalar{0});
+                if (std::abs(pt.row) <= tol || (lo_known && hi - lo <= tol)
+                    || (!lo_known && bhp <= floor)) {
+                    // The last: the root is below the floor, which is kept,
+                    // as operatingPointAtThp() keeps it.
+                    break;
+                }
+                Scalar next = (pt.slope > Scalar{0}) ? bhp - pt.row / pt.slope : lo;
+                if (!(next > lo && next < hi)) {
+                    next = lo_known ? Scalar{0.5} * (lo + hi) : lo;
+                }
+                bhp = next;
+                pt = at(bhp);
+            }
+            out.bhp = bhp;
+            out.q = ratesAt(bhp);
+            for (auto& v : out.q) { v = std::max(v, Scalar{0}); }
+            // row(b(p), p) = 0: db/dp = -(drow/dp) / (drow/dbhp).
+            out.dbhp_dp = (pt.slope > Scalar{0}) ? -pt.dp / pt.slope : Scalar{0};
+        }
+        cache = ThpBoundCache{true, p, out};
+        return out;
+    }
+
+    /// The highest of well \p w's bounds on its bhp at \p x over the branches
+    /// it has (setContinuousRows()): its group share's, its THP bound, its
+    /// own limits'.
+    Scalar bindingBound(const int w, const State& x) const
+    {
+        Scalar b = std::numeric_limits<Scalar>::lowest();
+        if (has_thp_branch_[w]) {
+            b = std::max(b, thpBound(w, x[pIdx(wells_[w].node)]).bhp);
+        }
+        if (has_group_branch_[w]) {
+            b = std::max(b, groupBhp(w, x));
+        }
+        if (own_bound_[w].has_value()) {
+            b = std::max(b, own_bound_[w]->bhp);
+        }
+        return b;
+    }
+
+    /// Whether well \p w's row is bhp - bindingBound() (setContinuousRows()):
+    /// a well with a THP branch or more than one branch.
+    bool continuousRow(const int w) const
+    {
+        return continuous_rows_ && (has_thp_branch_[w] || switchable_[w]);
+    }
+
     /// Each Active node's row, relative to its target, is scaled by this, so
     /// that a solve holds the targets 100 times tighter than the pressures
     /// (bar): with a tolerance of 1e-4, each target is met to 1e-6 of
@@ -1622,6 +1738,8 @@ public:
 
     State start(const State& node_pressure_guess) const override
     {
+        // A new solve: the wells' data may have changed since the last.
+        thp_bound_cache_.assign(wells_.size(), ThpBoundCache{});
         State x(size(), Scalar{0});
         const int n = numNodes();
         for (int i = 0; i < n; ++i) {
@@ -1740,6 +1858,20 @@ public:
                 continue;   // dropped: empty own_wells, nothing to adjust -- see finalize()
             }
             const auto& a = activeNodes_[k];
+            if (continuous_rows_ && well_switching_ && clamp_slope_[k] > Scalar{0}) {
+                // The clamp's min/max form at x (clampPiece()), whatever
+                // piece updateControls() picked, lambda_sat as it found it.
+                const Scalar s = clamp_slope_[k];
+                const Scalar lambda = x[lambdaIdx(k)];
+                const Scalar scale = (a.target > Scalar{0}) ? a.target : Scalar{1};
+                const auto weights = phaseWeights(a.mode, a.resv_coeff);
+                const Scalar sum = (activeNodeTotal(k, x, weights) - a.target) / scale;
+                const bool bounded = lambda_sat_[k] < std::numeric_limits<Scalar>::max();
+                const Scalar saturated = bounded ? s * (lambda - lambda_sat_[k])
+                                                 : std::numeric_limits<Scalar>::lowest();
+                r[lambdaIdx(k)] = kTargetRowScale * std::min(s * lambda, std::max(sum, saturated));
+                continue;
+            }
             switch (group_piece_[k]) {
             case GroupPiece::Saturated:
                 r[lambdaIdx(k)] = kTargetRowScale * clamp_slope_[k]
@@ -1758,9 +1890,15 @@ public:
         }
 
         // Well rows, by branch: group share (groupWellResidualRow()), own
-        // limits (ownLimitResidualRow()), THP (thpWellResidualRow()).
+        // limits (ownLimitResidualRow()), THP (thpWellResidualRow()); with
+        // setContinuousRows(), a well with a THP branch or more than one
+        // branch against the binding one of its bounds at x.
         for (int w = 0; w < numWells(); ++w) {
             if (!hasBhp(w)) {
+                continue;
+            }
+            if (continuousRow(w)) {
+                r[bhpIdx(w)] = (x[bhpIdx(w)] - bindingBound(w, x)) / unit::barsa;
                 continue;
             }
             r[bhpIdx(w)] = on_group_[w] ? groupWellResidualRow(w, x)
@@ -1946,6 +2084,12 @@ public:
                 J(row, row) += Scalar{1} / bar;
                 continue;
             }
+            if (continuous_rows_) {
+                // bhp - b_T(p_node) (setContinuousRows()).
+                J(row, row) += Scalar{1} / bar;
+                J(row, pIdx(well.node)) -= thpBound(w, x[pIdx(well.node)]).dbhp_dp / bar;
+                continue;
+            }
             const Scalar thp = x[pIdx(well.node)];
             const auto qw = wellPhaseRatesOwn(w, x);
             const auto t = tableLookup(well.vfp_table, thp, qw, well.alq, well.ipr_slope_limit,
@@ -1989,7 +2133,17 @@ public:
             if (!has_thp_branch_[w] && !switchable_[w]) { continue; }
             const auto& well = wells_[w];
             std::optional<std::pair<Scalar, std::array<Scalar, NP>>> at_thp;
-            if (has_thp_branch_[w]) {
+            if (has_thp_branch_[w] && continuous_rows_) {
+                // Capped where thpBound() finds no root below shut-in: the
+                // same test as below, from the bound the rows use.
+                const auto b = thpBound(w, x[pIdx(well.node)]);
+                moved = moved || (b.capped != thp_capped_[w]);
+                thp_capped_[w] = b.capped;
+                if (switchable_[w]) {
+                    at_thp = std::make_pair(b.bhp, b.q);
+                    thp_bound_bhp_[w] = b.bhp;
+                }
+            } else if (has_thp_branch_[w]) {
                 // Capped when the tubing needs at least the shut-in bhp at
                 // (next to) zero rate, decided at every iterate so that the
                 // cap follows the node pressure: on the slope-limited curve
@@ -2595,6 +2749,17 @@ private:
     // (lambda_sat), and the bhp of its THP bound (updateControls()).
     std::vector<std::array<Scalar, NP>> other_bound_q_;
     std::vector<Scalar> thp_bound_bhp_;
+    bool continuous_rows_ = false;   // see setContinuousRows()
+    // The last thpBound() per well, by node pressure: residual(), jacobian()
+    // and updateControls() at one iterate need it at the same pressure, and
+    // the next one starts from its bhp.
+    struct ThpBoundCache
+    {
+        bool valid = false;
+        Scalar p = 0;
+        ThpBound bound;
+    };
+    mutable std::vector<ThpBoundCache> thp_bound_cache_;
     bool node_fallback_from_wells_ = false;    // see setNodeFallbackFromWells()
     std::vector<std::optional<Scalar>> fixed_pressure_{std::nullopt};   // parallel to nodes_; see setFixedPressure()
     std::vector<Well> wells_;

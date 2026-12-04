@@ -38,9 +38,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 using namespace Opm;
@@ -1413,6 +1415,103 @@ BOOST_FIXTURE_TEST_CASE(group_that_cannot_meet_its_target_is_clamped_at_saturati
         BOOST_CHECK_CLOSE(result.well_phase_rates[w][SwitchingCase::Sys::kOil], cap->q[SwitchingCase::Sys::kOil], 1e-4);
     }
     checkAnalyticJacobian(sys, guess, result);
+}
+
+// With continuous rows a well's row is bhp - max(b_G, b_T, b_O) at the
+// iterate, whatever branch updateControls() picked there; without them, the
+// row of the branch it picked. B's share at the start is more than it lifts,
+// so updateControls() moves it off its group share.
+BOOST_FIXTURE_TEST_CASE(continuous_rows_do_not_depend_on_the_branch, Fixture)
+{
+    for (const bool continuous : {false, true}) {
+        SwitchingCase c(props, 900.0);
+        c.groupWell("A", 500.0, 100.0, 100.0);
+        const int b = c.groupWell("B", 500.0, 20.0, 40.0);
+        c.sys.setWellSwitching(true);
+        c.sys.setContinuousRows(continuous);
+        c.sys.finalize();
+        BOOST_CHECK_EQUAL(c.sys.continuousResidual(), continuous);
+        const auto x = c.sys.start({20.0 * unit::barsa});
+        const auto before = c.sys.residual(x);
+        BOOST_CHECK(c.sys.updateControls(x));
+        BOOST_CHECK_NE(c.sys.controlLetter(b), 'G');
+        const auto after = c.sys.residual(x);
+        double change = 0.0;
+        for (std::size_t i = 0; i < after.size(); ++i) {
+            change = std::max(change, std::abs(after[i] - before[i]));
+        }
+        if (continuous) {
+            BOOST_CHECK_SMALL(change, 1e-12);
+        } else {
+            BOOST_CHECK_GT(change, 1e-3);
+        }
+    }
+}
+
+// The switching cases above (THP capacity, own limit, saturation) solve to
+// the same rates with continuous rows, and their analytic Jacobian (the THP
+// bound's derivative in the node pressure) matches the differenced one.
+BOOST_FIXTURE_TEST_CASE(continuous_rows_solve_the_switching_cases_alike, Fixture)
+{
+    using Sys = SwitchingCase::Sys;
+    const std::vector<std::pair<double, std::function<void(SwitchingCase&)>>> cases{
+        {900.0, [](SwitchingCase& c) {
+             c.groupWell("A", 500.0, 100.0, 100.0);
+             c.groupWell("B", 500.0, 20.0, 40.0);
+         }},
+        {610.0, [](SwitchingCase& c) {
+             c.groupWell("A", 300.0, 100.0, 100.0);
+             c.thpMember("M", 0.0, 20.0, 40.0, 173.0);
+         }},
+        {2000.0, [](SwitchingCase& c) {
+             c.groupWell("A", 500.0, 20.0, 40.0);
+             c.groupWell("B", 500.0, 15.0, 38.0);
+         }},
+    };
+    for (const auto& [target, add_wells] : cases) {
+        std::array<std::vector<std::array<double, 3>>, 2> rates;
+        std::array<std::string, 2> letters;
+        for (const bool continuous : {false, true}) {
+            SwitchingCase c(props, target);
+            add_wells(c);
+            c.sys.setWellSwitching(true);
+            c.sys.setContinuousRows(continuous);
+            c.sys.finalize();
+            const std::vector<double> guess{20.0 * unit::barsa};
+            auto sys = c.sys;
+            const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+            BOOST_REQUIRE(result.converged);
+            rates[continuous] = result.well_phase_rates;
+            for (int w = 0; w < sys.numWells(); ++w) {
+                letters[continuous] += sys.controlLetter(w);
+            }
+            if (continuous && target < 1000.0) {
+                checkAnalyticJacobian(sys, guess, result);
+            } else if (continuous) {
+                // At saturation A converges onto a tie of its bounds, where
+                // differencing the max picks either piece: the iteration
+                // counts need not agree, the Jacobian and solution do.
+                auto copy = sys;
+                copy.setAnalyticJacobian(true);
+                checkJacobianAt(copy, copy.start(guess));
+                const auto analytic = NetworkSolve::solve(copy, guess, kParams, FullStep{});
+                BOOST_CHECK(analytic.converged);
+                for (std::size_t i = 0; i < result.node_pressure.size(); ++i) {
+                    BOOST_CHECK_CLOSE(analytic.node_pressure[i], result.node_pressure[i], 1e-6);
+                }
+            }
+        }
+        BOOST_TEST_CONTEXT("target " << target)
+        {
+            // At saturation A sits at a tie of its bounds, on either branch.
+            if (target < 1000.0) {
+                BOOST_CHECK_EQUAL(letters[0], letters[1]);
+            }
+            for (std::size_t w = 0; w < rates[0].size(); ++w) {
+                BOOST_CHECK_CLOSE(rates[0][w][Sys::kOil], rates[1][w][Sys::kOil], 1e-4);
+            }
+        }
+    }
 }
 
 // Coverage for member_wells holding a Pinned well, not just a Thp one -- every

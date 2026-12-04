@@ -147,6 +147,7 @@ BlackoilModelParameters<Scalar>::BlackoilModelParameters()
     group_tree_node_fallback_from_wells_ = Parameters::Get<Parameters::GroupTreeNodeFallbackFromWells>();
     group_tree_flattening_ = Parameters::Get<Parameters::GroupTreeFlattening>();
     group_tree_well_switching_ = Parameters::Get<Parameters::GroupTreeWellSwitching>();
+    group_tree_continuous_rows_ = Parameters::Get<Parameters::GroupTreeContinuousRows>();
     group_tree_network_step_ = Parameters::Get<Parameters::GroupTreeNetworkStep>();
 }
 
@@ -438,6 +439,11 @@ void BlackoilModelParameters<Scalar>::registerParameters()
          "whichever binds, with each group's lambda clamped between 0 and the value at which "
          "every such well has reached its THP or own bound. Off: each well keeps the control "
          "the last well solves gave it");
+    Parameters::Register<Parameters::GroupTreeContinuousRows>
+        ("Group-tree network solver: write each well's row in bhp units, against the binding "
+         "one of its bounds (group share, THP limit, own limits), its THP bound from an inner "
+         "solve, so that the residual is continuous where a well switches and the line search "
+         "applies there too");
     Parameters::Register<Parameters::GroupTreeFlattening>
         ("Group-tree network solver: how a tubing curve (beyond its IPR slope limit) or a "
          "flattened branch table (falling with flow) is flattened: 'interval' (a too steep run "

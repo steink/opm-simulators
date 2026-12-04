@@ -73,6 +73,7 @@ struct Options
     bool fraction_blend = false;
     bool envelope = false;
     bool switching = false;   // --group-tree-well-switching
+    bool continuous = false;   // --group-tree-continuous-rows
 };
 
 // Not solved by the present solver. Take a system out when it converges.
@@ -300,6 +301,7 @@ Built build(const Family& family, const Record& record, const Options& options)
     b.system.setNodeFractionBlend(options.fraction_blend);
     b.system.setFlattening(options.envelope ? detail::Flattening::Envelope : detail::Flattening::Interval);
     b.system.setWellSwitching(options.switching);
+    b.system.setContinuousRows(options.continuous);
     b.system.finalize();
     for (std::size_t n = 1; n < flattened.size(); ++n) {
         b.system.setNodeFlattening(static_cast<int>(n), flattened[n]);
@@ -343,4 +345,9 @@ BOOST_AUTO_TEST_CASE(norne_switching) { check("norne_switching", Options{true, t
 BOOST_AUTO_TEST_CASE(norne_switching_on)
 {
     check("norne_switching", Options{true, true, true, true}, kUnsolvedSwitching);
+}
+// With continuous rows jul15 is solved too.
+BOOST_AUTO_TEST_CASE(norne_switching_continuous)
+{
+    check("norne_switching", Options{true, true, true, true, true}, kNone);
 }
