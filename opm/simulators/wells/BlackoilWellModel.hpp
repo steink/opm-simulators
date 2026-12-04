@@ -963,14 +963,21 @@ template<class Scalar> class WellContributions;
                                      bool commitRates,
                                      DeferredLogger& deferred_logger);
 
+            /// @brief Remember each local balancer-owned producer's current
+            ///   production control as the committed one, for
+            ///   localSolvesDisagreeWithBalancer_(): after commitBalancedTree_(),
+            ///   and again after the group-tree network solve's commit, which can
+            ///   put THP wells on their group share.
+            void recordCommittedControls_();
+
             /// @brief True, on every rank, if a local well solve since the last
-            ///   commitBalancedTree_() ended any balancer-owned producer on a
+            ///   recordCommittedControls_() ended any balancer-owned producer on a
             ///   different control than the one committed -- the balancer's
             ///   categorization no longer matches what the wells can do.
             bool localSolvesDisagreeWithBalancer_() const;
 
             /// Each local balancer-owned producer's production control as of the
-            /// last commitBalancedTree_(); cleared at the start of each timestep.
+            /// last recordCommittedControls_(); cleared at the start of each timestep.
             std::unordered_map<std::string, Well::ProducerCMode> balancer_committed_cmodes_;
 
             /// @brief Master-side: send the trailing-final is_final = true to

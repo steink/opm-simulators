@@ -287,7 +287,9 @@ public:
     /// group-controlled takes the network's allocation (guide rate x lambda,
     /// in its Active group's mode) as its group target, so that its own solve
     /// lands where the network put it. Its THP limit is already that solve's
-    /// node pressure. An Active group with a negative lambda keeps the
+    /// node pressure. A THP well the solve switched onto its group share
+    /// (--group-tree-well-switching) becomes group-controlled (GRUP) at its
+    /// allocation. An Active group with a negative lambda keeps the
     /// balancer's targets (no allocation to commit), and so does a well whose
     /// target is not for that group and mode. Logged at debug level.
     void commitGroupTreeAllocations(const int reportStepIdx, DeferredLogger& deferred_logger);

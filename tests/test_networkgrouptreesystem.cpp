@@ -1139,7 +1139,8 @@ BOOST_FIXTURE_TEST_CASE(group_well_over_its_thp_capacity_switches_to_its_thp_row
 }
 
 // A THP well available for group control that would lift more than its
-// share moves onto its group share; the node gets a lambda for it.
+// share moves onto its group share; the node gets a lambda for it, and the
+// allocation hands the well its share as a group target.
 BOOST_FIXTURE_TEST_CASE(thp_member_above_its_share_switches_to_its_group_share, Fixture)
 {
     SwitchingCase c(props, 600.0);
@@ -1155,6 +1156,31 @@ BOOST_FIXTURE_TEST_CASE(thp_member_above_its_share_switches_to_its_group_share, 
     BOOST_CHECK_CLOSE(result.well_phase_rates[a][SwitchingCase::Sys::kOil], 300.0 * SwitchingCase::m3d, 1e-6);
     BOOST_CHECK_CLOSE(result.well_phase_rates[m][SwitchingCase::Sys::kOil], 300.0 * SwitchingCase::m3d, 1e-6);
     checkAnalyticJacobian(sys, guess, result);
+
+    const auto allocations = sys.groupAllocations(result);
+    BOOST_REQUIRE_EQUAL(allocations.size(), 1u);
+    const auto& alloc = allocations.front();
+    BOOST_CHECK_EQUAL(alloc.name, "PLAT");
+    BOOST_REQUIRE(alloc.lambda.has_value());
+    BOOST_REQUIRE_EQUAL(alloc.wells.size(), 1u);
+    BOOST_CHECK_EQUAL(alloc.wells[0].first, "A");
+    BOOST_REQUIRE_EQUAL(alloc.thp_wells_on_share.size(), 1u);
+    BOOST_CHECK_EQUAL(alloc.thp_wells_on_share[0].first, "M");
+    BOOST_CHECK_CLOSE(alloc.thp_wells_on_share[0].second,
+                      300.0 * SwitchingCase::m3d * *alloc.lambda, 1e-6);
+    BOOST_CHECK_CLOSE(alloc.thp_wells_on_share[0].second, 300.0 * SwitchingCase::m3d, 1e-6);
+
+    // Without switching the THP well stays on its THP row: nothing on the share.
+    SwitchingCase off(props, 600.0);
+    off.groupWell("A", 300.0, 100.0, 100.0);
+    off.thpMember("M", 300.0, 100.0, 100.0);
+    off.sys.finalize();
+    auto sys_off = off.sys;
+    const auto result_off = NetworkSolve::solve(sys_off, guess, kParams, FullStep{});
+    BOOST_REQUIRE(result_off.converged);
+    const auto allocations_off = sys_off.groupAllocations(result_off);
+    BOOST_REQUIRE_EQUAL(allocations_off.size(), 1u);
+    BOOST_CHECK(allocations_off.front().thp_wells_on_share.empty());
 }
 
 // A target the wells cannot meet: every one at its THP bound, lambda clamped

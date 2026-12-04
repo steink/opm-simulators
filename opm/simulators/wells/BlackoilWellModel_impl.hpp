@@ -1990,7 +1990,9 @@ namespace Opm {
         // which then needs further rounds). The group-controlled wells then
         // take the network's allocation from the same solve in place of the
         // balancer's targets, which were computed at the previous node
-        // pressures: A3 then lands where the network put them.
+        // pressures, and the THP wells the solve put on their group share
+        // become group-controlled at it: A3 then lands where the network put
+        // them.
         const bool balancer_changed = commitBalancedTree_(tree, /*commitRates=*/false, deferred_logger);
         this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
         const Scalar network_imbalance = grid().comm().max(
@@ -1999,6 +2001,7 @@ namespace Opm {
                                            param_.network_max_pressure_update_in_bars_ * unit::barsa,
                                            details::DomainScope::Production));
         this->network_.commitGroupTreeAllocations(reportStepIdx, deferred_logger);
+        this->recordCommittedControls_();
 
         // A3: solve the wells at the committed constraints.
         std::unordered_set<std::string> stopped_before_a3;
@@ -2303,6 +2306,15 @@ namespace Opm {
     {
         const bool changed = ProdGroupTreeBalancer::applyTreeToState(tree, *this, deferred_logger,
                                                                      commitRates);
+        this->recordCommittedControls_();
+        return grid().comm().max(static_cast<int>(changed)) > 0;
+    }
+
+    template<typename TypeTag>
+    void
+    BlackoilWellModel<TypeTag>::
+    recordCommittedControls_()
+    {
         balancer_committed_cmodes_.clear();
         for (const auto& well : well_container_) {
             if (this->balancerOwnsProductionControl_(*well)) {
@@ -2310,7 +2322,6 @@ namespace Opm {
                     well->name(), this->wellState().well(well->indexOfWell()).production_cmode);
             }
         }
-        return grid().comm().max(static_cast<int>(changed)) > 0;
     }
 
     template<typename TypeTag>

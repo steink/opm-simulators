@@ -1001,33 +1001,45 @@ public:
         return out;
     }
 
-    /// What a solution allocates to one Active node's own (group-controlled)
-    /// wells: its lambda and each well's own (pre-efficiency) rate in the
-    /// node's mode, guide_rate * lambda. That rate is the group target under
-    /// which the well's own solve lands where the network put it.
+    /// What a solution allocates to one Active node's group share: its
+    /// lambda and the own (pre-efficiency) rate in the node's mode of each
+    /// well on the share. That rate is the group target under which the
+    /// well's own solve lands where the network put it. The node's own
+    /// (group-controlled) wells are in \c wells, at guide_rate * lambda or,
+    /// switched to their THP row (setWellSwitching()), at their THP rate;
+    /// the Thp wells the solution switched onto the share are in
+    /// \c thp_wells_on_share, at guide_rate * lambda.
     struct GroupAllocation
     {
         std::string name;   // the Active node
         ::Opm::Well::ProducerCMode mode{::Opm::Well::ProducerCMode::CMODE_UNDEFINED};
-        std::optional<Scalar> lambda;   // nullopt: no own well with a positive guide rate
+        std::optional<Scalar> lambda;   // nullopt: no well on the share with a positive guide rate
         std::vector<std::pair<std::string, Scalar>> wells;   // (name, rate in mode), SI
+        std::vector<std::pair<std::string, Scalar>> thp_wells_on_share;   // as wells
     };
 
-    /// The allocation at \p result of every Active node with wells of its own.
+    /// The allocation at \p result of every Active node with wells of its
+    /// own or with Thp wells on its share.
     std::vector<GroupAllocation> groupAllocations(const Result<Scalar>& result) const
     {
         std::vector<GroupAllocation> out;
         for (int k = 0; k < numActiveNodes(); ++k) {
             const auto& a = activeNodes_[k];
-            if (a.own_wells.empty()) {
-                continue;
-            }
-            GroupAllocation alloc{a.name, a.mode, lambdaFromRates(k, result.well_phase_rates), {}};
             const auto weights = phaseWeights(a.mode, a.resv_coeff);
+            GroupAllocation alloc{a.name, a.mode, lambdaFromRates(k, result.well_phase_rates),
+                                  {}, {}};
             for (const int w : a.own_wells) {
                 alloc.wells.emplace_back(wells_[w].name, projectOnMode(result.well_phase_rates[w], weights));
             }
-            out.push_back(std::move(alloc));
+            for (const auto& [w, eff] : group_members_[k]) {
+                if (wells_[w].kind == WellKind::Thp && on_group_[w]) {
+                    const Scalar rate = projectOnMode(result.well_phase_rates[w], weights);
+                    alloc.thp_wells_on_share.emplace_back(wells_[w].name, rate);
+                }
+            }
+            if (!alloc.wells.empty() || !alloc.thp_wells_on_share.empty()) {
+                out.push_back(std::move(alloc));
+            }
         }
         return out;
     }

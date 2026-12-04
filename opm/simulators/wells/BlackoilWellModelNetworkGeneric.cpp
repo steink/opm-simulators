@@ -1269,6 +1269,8 @@ commitGroupTreeAllocations(const int reportStepIdx, DeferredLogger& deferred_log
 {
     auto& well_state = well_model_.wellState();
     int committed = 0;
+    // THP wells the network switched onto their group share.
+    std::vector<std::string> onto_share;
     // The largest change of a target, relative to the larger of the two.
     std::string largest;
     Scalar largest_rel = 0, largest_from = 0, largest_to = 0;
@@ -1281,21 +1283,27 @@ commitGroupTreeAllocations(const int reportStepIdx, DeferredLogger& deferred_log
             continue;
         }
         const auto group_mode = groupProductionMode(alloc.mode);
-        for (const auto& [name, rate] : alloc.wells) {
+        // A well takes the rate as its group target if the balancer gave it
+        // a target from this node in this mode: as its control for a
+        // group-controlled well, as the hypothetical one it is checked
+        // against for a THP well (ProdGroupTreeBalancer::setTargets()),
+        // which then becomes group-controlled.
+        const auto commit = [&](const std::string& name, const Scalar rate, const bool onto_group) {
             if (!well_state.has(name)) {
-                continue;   // not on this rank
+                return;   // not on this rank
             }
             auto& ws = well_state.well(name);
-            if (ws.production_cmode != Well::ProducerCMode::GRUP || !ws.group_target.has_value()
+            const bool grup = ws.production_cmode == Well::ProducerCMode::GRUP;
+            if ((!grup && !onto_group) || !ws.group_target.has_value()
                 || ws.use_group_target_fallback || ws.group_target->group_name != alloc.name
                 || ws.group_target->production_cmode != group_mode) {
-                kept.push_back(fmt::format("{} (target {} {})", name,
+                kept.push_back(fmt::format("{} ({}target {} {})", name, grup ? "" : "not GRUP, ",
                                            ws.group_target.has_value() ? ws.group_target->group_name
                                                                        : std::string("none"),
                                            ws.group_target.has_value()
                                                ? Group::ProductionCMode2String(ws.group_target->production_cmode)
                                                : std::string("-")));
-                continue;
+                return;
             }
             const Scalar from = ws.group_target->target_value;
             const Scalar scale = std::max(std::abs(from), std::abs(rate));
@@ -1307,15 +1315,28 @@ commitGroupTreeAllocations(const int reportStepIdx, DeferredLogger& deferred_log
                 largest_to = rate;
             }
             ws.group_target->target_value = rate;
+            if (!grup) {
+                ws.production_cmode = Well::ProducerCMode::GRUP;
+                onto_share.push_back(name);
+            }
             ++committed;
+        };
+        for (const auto& [name, rate] : alloc.wells) {
+            commit(name, rate, /*onto_group=*/false);
+        }
+        for (const auto& [name, rate] : alloc.thp_wells_on_share) {
+            commit(name, rate, /*onto_group=*/true);
         }
     }
     if (committed == 0 && kept.empty()) {
         return;
     }
     deferred_logger.debug(fmt::format(
-        "GroupTreeCommit at report step {}: {} group-controlled well(s) take the network's allocation{}{}",
+        "GroupTreeCommit at report step {}: {} well(s) take the network's allocation{}{}{}",
         reportStepIdx, committed,
+        onto_share.empty() ? std::string{}
+                           : fmt::format("; THP well(s) onto their group share: {}",
+                                         fmt::join(onto_share, ", ")),
         largest.empty() ? std::string{}
                         : fmt::format("; largest change {} {:.6g} -> {:.6g} m3/d ({:.2g})", largest,
                                       largest_from * unit::day, largest_to * unit::day, largest_rel),
