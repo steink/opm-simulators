@@ -122,9 +122,13 @@ Group::ProductionCMode groupProductionMode(const Well::ProducerCMode mode)
 } // namespace
 
 // The group-tree network solve: full steps, and from iteration 20 a line
-// search, to break the cycles full steps can fall into.
+// search, to break the cycles full steps can fall into. Converged within
+// 1e-4 bar on the pressure and well rows, and 1e-6 of each target on the
+// target rows (GroupTreeSystem::kTargetRowScale): near a flat stretch of a
+// tubing curve or of a group's sum a small error there is a large one in
+// some well's rate.
 template<class Scalar>
-constexpr NetworkSolve::Parameters<Scalar> kGroupTreeSolveParams{1e-2, 50, 20};
+constexpr NetworkSolve::Parameters<Scalar> kGroupTreeSolveParams{1e-4, 50, 20};
 
 // Above this max residual of its best iterate [bar or relative], an
 // unconverged group-tree solve is reported as far from a network solution.

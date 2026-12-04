@@ -1362,6 +1362,14 @@ private:
         return {bhp, q};
     }
 
+    /// Each Active node's row, relative to its target, is scaled by this, so
+    /// that a solve holds the targets 100 times tighter than the pressures
+    /// (bar): with a tolerance of 1e-4, each target is met to 1e-6 of
+    /// itself. Of all the rows the target is where an error counts most: a
+    /// group with a few wells on their share meets its target only through
+    /// them, and 1% of a field target can be several percent of their rates.
+    static constexpr Scalar kTargetRowScale = 100;
+
 public:
     /// Whether node \p i can flow on its real branch table with the wells
     /// under it, at the upstream pressure of \p result (a converged solve).
@@ -1734,10 +1742,11 @@ public:
             const auto& a = activeNodes_[k];
             switch (group_piece_[k]) {
             case GroupPiece::Saturated:
-                r[lambdaIdx(k)] = clamp_slope_[k] * (x[lambdaIdx(k)] - lambda_sat_[k]);
+                r[lambdaIdx(k)] = kTargetRowScale * clamp_slope_[k]
+                    * (x[lambdaIdx(k)] - lambda_sat_[k]);
                 continue;
             case GroupPiece::Zero:
-                r[lambdaIdx(k)] = clamp_slope_[k] * x[lambdaIdx(k)];
+                r[lambdaIdx(k)] = kTargetRowScale * clamp_slope_[k] * x[lambdaIdx(k)];
                 continue;
             case GroupPiece::Sum:
                 break;
@@ -1745,7 +1754,7 @@ public:
             const auto weights = phaseWeights(a.mode, a.resv_coeff);
             const Scalar sum = activeNodeTotal(k, x, weights);
             const Scalar scale = (a.target > Scalar{0}) ? a.target : Scalar{1};
-            r[lambdaIdx(k)] = (sum - a.target) / scale;
+            r[lambdaIdx(k)] = kTargetRowScale * (sum - a.target) / scale;
         }
 
         // Well rows, by branch: group share (groupWellResidualRow()), own
@@ -1945,6 +1954,14 @@ public:
                 + t.dq[kWater] * well.ipr_b[kWater] + t.dq[kGas] * well.ipr_b[kGas];
             J(row, row) += (Scalar{1} - dtable_dbhp) / bar;
             J(row, pIdx(well.node)) -= t.dthp / bar;
+        }
+        // The target rows' scale (kTargetRowScale).
+        for (int k = 0; k < numActiveNodes(); ++k) {
+            if (lambda_slot_[k] >= 0) {
+                for (int j = 0; j < size(); ++j) {
+                    J(lambdaIdx(k), j) *= kTargetRowScale;
+                }
+            }
         }
         return J;
     }
