@@ -433,10 +433,11 @@ void BlackoilModelParameters<Scalar>::registerParameters()
          "compositions, mixed as the node carries them, rather than from the node's flow at its "
          "last converged solve");
     Parameters::Register<Parameters::GroupTreeWellSwitching>
-        ("Group-tree network solver: let a group-controlled well switch to its THP limit (the node "
-         "pressure) and a THP-limited well available for group control switch to its group share "
-         "inside the network solve, whichever binds, with each group's lambda clamped between 0 "
-         "and the value at which every such well has reached its THP bound");
+        ("Group-tree network solver: let each well switch inside the network solve between its "
+         "group share, its THP limit (the node pressure) and its own rate and BHP limits, "
+         "whichever binds, with each group's lambda clamped between 0 and the value at which "
+         "every such well has reached its THP or own bound. Off: each well keeps the control "
+         "the last well solves gave it");
     Parameters::Register<Parameters::GroupTreeFlattening>
         ("Group-tree network solver: how a tubing curve (beyond its IPR slope limit) or a "
          "flattened branch table (falling with flow) is flattened: 'interval' (a too steep run "

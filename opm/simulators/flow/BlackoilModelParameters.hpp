@@ -192,7 +192,7 @@ struct GroupTreeReopenThpMargin { static constexpr Scalar value = 0.0; };
 struct GroupTreeBranchFlattening { static constexpr bool value = true; };
 struct GroupTreeNodeFractionBlend { static constexpr bool value = true; };
 struct GroupTreeFlattening { static constexpr auto value = "envelope"; };
-struct GroupTreeWellSwitching { static constexpr bool value = false; };
+struct GroupTreeWellSwitching { static constexpr bool value = true; };
 struct GroupTreeNodeFallbackFromWells { static constexpr bool value = true; };
 struct GroupTreeNetworkStep { static constexpr auto value = "full"; };
 template<class Scalar>

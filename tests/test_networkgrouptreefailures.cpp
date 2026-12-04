@@ -64,7 +64,9 @@ const NetworkSolve::Parameters<double> kParams{1e-2, 50, 20};
 // defaults (the stored fallback, switched to at the first FLO value; interval
 // flattening), or, with all three, what the simulator does by default
 // (--group-tree-node-fallback-from-wells, --group-tree-node-fraction-blend,
-// --group-tree-flattening=envelope).
+// --group-tree-flattening=envelope). The simulator switches wells by default
+// too (--group-tree-well-switching), which only the dumps that carry the
+// switching data (norne_switching) can do.
 struct Options
 {
     bool fallback_from_wells = false;
