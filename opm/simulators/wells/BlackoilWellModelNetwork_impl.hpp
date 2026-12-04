@@ -146,6 +146,7 @@ configureSolvers(DeferredLogger& deferred_logger)
                          "expected interval or envelope", deferred_logger);
     }
     this->useEnvelopeFlattening(flattening == "envelope");
+    this->useWellSwitching(well_model_.param().group_tree_well_switching_);
     const auto& step = well_model_.param().group_tree_network_step_;
     if (step != "full" && step != "linesearch") {
         OPM_DEFLOG_THROW(std::runtime_error,

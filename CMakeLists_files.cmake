@@ -736,6 +736,8 @@ list (APPEND TEST_DATA_FILES
   tests/equil_base.DATA
   tests/grouptree_model5_systems.txt
   tests/grouptree_model5_tables.txt
+  tests/grouptree_norne_switching_systems.txt
+  tests/grouptree_norne_switching_tables.txt
   tests/grouptree_norne_systems.txt
   tests/grouptree_norne_tables.txt
   tests/numaquifer_equil_immobile.DATA

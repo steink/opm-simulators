@@ -775,6 +775,7 @@ solveGroupTree(const Network::ExtNetwork& network,
         const auto data = groupTreeSwitchingData(system, reportStepIdx, balancedTree);
         system.setSwitchingData(data.limits, data.guide_rate);
     }
+    system.setWellSwitching(well_switching_);
     system.finalize();
 
     std::vector<Scalar> guess(system.numNodes());

@@ -140,6 +140,11 @@ public:
 
     /// Shorten a Newton step so it stays where the tables are defined.
     virtual State limitStep(const State& x, const State& dx) const = 0;
+    /// The fraction (0, 1] of the step \p dx (after limitStep()) to take so
+    /// that it stops just past the first change of the controls the system
+    /// predicts along it; 1 for none. A full step can jump over the narrow
+    /// window between two controls' switching points and cycle between them.
+    virtual Scalar stepToSwitch(const State& /*x*/, const State& /*dx*/) const { return Scalar{1}; }
 
     virtual State pressures(const State& x) const = 0;
     virtual State wellRates(const State& x) const = 0;
@@ -327,6 +332,11 @@ solve(Sys& system,
         }
 
         dx = system.limitStep(x, dx);
+        if (const Scalar alpha = system.stepToSwitch(x, dx); alpha < Scalar{1}) {
+            for (auto& d : dx) {
+                d *= alpha;
+            }
+        }
         // The residual jumps when a control switches, and that jump is not a
         // failure to make progress. Letting a globalisation veto it stalls the
         // active set instead of resolving it.

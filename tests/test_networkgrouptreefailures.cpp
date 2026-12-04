@@ -70,6 +70,7 @@ struct Options
     bool fallback_from_wells = false;
     bool fraction_blend = false;
     bool envelope = false;
+    bool switching = false;   // --group-tree-well-switching
 };
 
 // Not solved by the present solver. Take a system out when it converges.
@@ -97,6 +98,12 @@ const std::set<std::string> kUnsolvedFallbackBlend = [] {
     out.erase("msw_may20_flat_candidate");
     return out;
 }();
+
+// The norne_switching systems: group-controlled wells under RES1 whose solves
+// cycled between their group share and their THP row (or cap) with
+// switching, the full steps jumping over the narrow window near a well's
+// lift cliff; all are solved, with switching and without.
+const std::set<std::string> kNone{};
 
 // Not solved with these and the envelope as well, whose flattened curves are
 // continuous in THP.
@@ -243,12 +250,15 @@ Built build(const Family& family, const Record& record, const Options& options)
             w.reference_q = three(27);
             // The switching data, in dumps that have it (Well::group_node,
             // group_guide_rate, own_limits).
+            // A well's THP is its node's pressure where the dump does not say
+            // (Well::network_thp): every producer in a network has it.
+            w.network_thp = w.node > 0 && w.vfp_table != NoTable;
             if (t.size() > 32) {
                 w.group_node = std::stoi(t[30]);
                 w.group_guide_rate = num(31);
+                std::size_t i = 33;
                 if (const int n = std::stoi(t[32]); n >= 0) {
                     Sys::IndividualLimits lim;
-                    std::size_t i = 33;
                     for (int k = 0; k < n; ++k, i += 2) {
                         lim.rates.emplace_back(static_cast<::Opm::Well::ProducerCMode>(std::stoi(t[i])),
                                                num(static_cast<int>(i) + 1));
@@ -256,6 +266,10 @@ Built build(const Family& family, const Record& record, const Options& options)
                     lim.bhp = opt(static_cast<int>(i));
                     lim.resv_coeff = three(static_cast<int>(i) + 1);
                     w.own_limits = lim;
+                    i += 4;
+                }
+                if (i < t.size()) {
+                    w.network_thp = t[i] == "1";
                 }
             }
             b.system.addWell(w);
@@ -277,6 +291,7 @@ Built build(const Family& family, const Record& record, const Options& options)
     b.system.setNodeFallbackFromWells(options.fallback_from_wells);
     b.system.setNodeFractionBlend(options.fraction_blend);
     b.system.setFlattening(options.envelope ? detail::Flattening::Envelope : detail::Flattening::Interval);
+    b.system.setWellSwitching(options.switching);
     b.system.finalize();
     for (std::size_t n = 1; n < flattened.size(); ++n) {
         b.system.setNodeFlattening(static_cast<int>(n), flattened[n]);
@@ -316,3 +331,5 @@ BOOST_AUTO_TEST_CASE(norne_fallback_blend_envelope)
 {
     check("norne", Options{true, true, true}, kUnsolvedFallbackBlendEnvelope);
 }
+BOOST_AUTO_TEST_CASE(norne_switching) { check("norne_switching", Options{true, true, true, false}, kNone); }
+BOOST_AUTO_TEST_CASE(norne_switching_on) { check("norne_switching", Options{true, true, true, true}, kNone); }

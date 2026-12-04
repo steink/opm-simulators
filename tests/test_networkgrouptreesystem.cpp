@@ -1039,6 +1039,152 @@ BOOST_FIXTURE_TEST_CASE(switching_data_is_set_per_well, Fixture)
     BOOST_CHECK(!w[t2_idx].own_limits.has_value());
 }
 
+namespace {
+
+// One network node (table 3) to a 10 bar terminal, one ORAT-controlled Active
+// node over it, and oil-only wells with an IPR q = pi * (p_shutin - bhp).
+struct SwitchingCase
+{
+    using Sys = GroupTreeSystem<double>;
+    static constexpr double m3d = 1.0 / 86400.0;
+
+    explicit SwitchingCase(const VFPProdProperties<double>& props, const double target_m3d)
+        : sys(props)
+    {
+        sys.addNode(Node{"N1", /*parent=*/0, /*vfp_table=*/3, /*efficiency=*/1.0});
+        sys.setTerminalPressure(10.0 * unit::barsa);
+        Sys::ActiveNode plat;
+        plat.name = "PLAT";
+        plat.mode = Opm::Well::ProducerCMode::ORAT;
+        plat.target = target_m3d * m3d;
+        node = sys.addActiveNode(plat);
+    }
+
+    Sys::Well well(const std::string& name, const Sys::WellKind kind, const double pi_m3d_per_bar,
+                   const double shutin_bar) const
+    {
+        Sys::Well w;
+        w.name = name;
+        w.node = 1;
+        w.kind = kind;
+        w.vfp_table = 3;
+        w.network_thp = true;
+        w.ipr_b[Sys::kOil] = -pi_m3d_per_bar * m3d / unit::barsa;
+        w.ipr_a[Sys::kOil] = pi_m3d_per_bar * m3d * shutin_bar;
+        return w;
+    }
+    int groupWell(const std::string& name, const double guide_m3d, const double pi, const double shutin)
+    {
+        auto w = well(name, Sys::WellKind::Group, pi, shutin);
+        w.active_node = node;
+        w.guide_rate = guide_m3d * m3d;
+        const int idx = sys.addWell(w);
+        sys.activeNode(node).own_wells.push_back(idx);
+        return idx;
+    }
+    int thpMember(const std::string& name, const double guide_m3d, const double pi, const double shutin)
+    {
+        auto w = well(name, Sys::WellKind::Thp, pi, shutin);
+        w.group_node = node;
+        w.group_guide_rate = guide_m3d * m3d;
+        const int idx = sys.addWell(w);
+        sys.activeNode(node).member_wells.emplace_back(idx, 1.0);
+        return idx;
+    }
+
+    Sys sys;
+    int node = -1;
+};
+
+} // namespace
+
+// A group-controlled well whose share is more than its tubing lifts at the
+// node pressure moves to its THP row; the other takes up the rest of the
+// target. Without switching it stays on its share, over its capacity. (The
+// target is off the table's FLO knots, so that the Jacobian check does not
+// difference across one.)
+BOOST_FIXTURE_TEST_CASE(group_well_over_its_thp_capacity_switches_to_its_thp_row, Fixture)
+{
+    for (const bool switching : {false, true}) {
+        SwitchingCase c(props, 900.0);
+        const int a = c.groupWell("A", 500.0, 100.0, 100.0);   // lifts thousands of m3/d
+        const int b = c.groupWell("B", 500.0, 20.0, 40.0);     // lifts about 280 m3/d
+        c.sys.setWellSwitching(switching);
+        c.sys.finalize();
+        const std::vector<double> guess{20.0 * unit::barsa};
+        auto sys = c.sys;
+        const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+        BOOST_REQUIRE(result.converged);
+        const double qa = result.well_phase_rates[a][SwitchingCase::Sys::kOil];
+        const double qb = result.well_phase_rates[b][SwitchingCase::Sys::kOil];
+        BOOST_CHECK_CLOSE(qa + qb, 900.0 * SwitchingCase::m3d, 1e-6);
+        const auto cap = sys.capacityAtNodePressure(b, result.node_pressure[1]);
+        BOOST_REQUIRE(cap.has_value());
+        const auto issues = sys.checkCategorization(result, {}, [](const std::string&, Opm::Well::ProducerCMode) {
+            return std::optional<double>{};
+        });
+        if (switching) {
+            BOOST_CHECK_EQUAL(sys.controlLetter(b), 'T');
+            BOOST_CHECK_EQUAL(sys.controlLetter(a), 'G');
+            BOOST_CHECK_CLOSE(qb, cap->q[SwitchingCase::Sys::kOil], 1e-4);
+            BOOST_CHECK_LT(qb, qa);
+            BOOST_CHECK(issues.empty());
+            checkAnalyticJacobian(sys, guess, result);
+        } else {
+            BOOST_CHECK_CLOSE(qa, qb, 1e-6);
+            BOOST_CHECK_GT(qb, cap->q[SwitchingCase::Sys::kOil]);
+            BOOST_CHECK(!issues.empty());
+        }
+    }
+}
+
+// A THP well available for group control that would lift more than its
+// share moves onto its group share; the node gets a lambda for it.
+BOOST_FIXTURE_TEST_CASE(thp_member_above_its_share_switches_to_its_group_share, Fixture)
+{
+    SwitchingCase c(props, 600.0);
+    const int a = c.groupWell("A", 300.0, 100.0, 100.0);
+    const int m = c.thpMember("M", 300.0, 100.0, 100.0);
+    c.sys.setWellSwitching(true);
+    c.sys.finalize();
+    const std::vector<double> guess{20.0 * unit::barsa};
+    auto sys = c.sys;
+    const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+    BOOST_REQUIRE(result.converged);
+    BOOST_CHECK_EQUAL(sys.controlLetter(m), 'G');
+    BOOST_CHECK_CLOSE(result.well_phase_rates[a][SwitchingCase::Sys::kOil], 300.0 * SwitchingCase::m3d, 1e-6);
+    BOOST_CHECK_CLOSE(result.well_phase_rates[m][SwitchingCase::Sys::kOil], 300.0 * SwitchingCase::m3d, 1e-6);
+    checkAnalyticJacobian(sys, guess, result);
+}
+
+// A target the wells cannot meet: every one at its THP bound, lambda clamped
+// at lambda_sat -- a solution, not a singular Jacobian. lambda_sat is where
+// the well with the largest bound per guide rate (A) reaches it: A sits at a
+// tie of its two bounds, on either branch, B on its THP row.
+BOOST_FIXTURE_TEST_CASE(group_that_cannot_meet_its_target_is_clamped_at_saturation, Fixture)
+{
+    SwitchingCase c(props, 2000.0);
+    const int a = c.groupWell("A", 500.0, 20.0, 40.0);
+    const int b = c.groupWell("B", 500.0, 15.0, 38.0);
+    c.sys.setWellSwitching(true);
+    c.sys.finalize();
+    const std::vector<double> guess{20.0 * unit::barsa};
+    auto sys = c.sys;
+    const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+    BOOST_REQUIRE(result.converged);
+    BOOST_CHECK(sys.groupPiece(c.node) == SwitchingCase::Sys::GroupPiece::Saturated);
+    BOOST_CHECK_EQUAL(sys.controlLetter(b), 'T');
+    const double total = result.well_phase_rates[a][SwitchingCase::Sys::kOil]
+        + result.well_phase_rates[b][SwitchingCase::Sys::kOil];
+    BOOST_CHECK_LT(total, 2000.0 * SwitchingCase::m3d);
+    for (const int w : {a, b}) {
+        const auto cap = sys.capacityAtNodePressure(w, result.node_pressure[1]);
+        BOOST_REQUIRE(cap.has_value());
+        BOOST_CHECK_CLOSE(result.well_phase_rates[w][SwitchingCase::Sys::kOil], cap->q[SwitchingCase::Sys::kOil], 1e-4);
+    }
+    checkAnalyticJacobian(sys, guess, result);
+}
+
 // Coverage for member_wells holding a Pinned well, not just a Thp one -- every
 // other test above only ever exercised this list with WellKind::Thp. A Pinned
 // well is an ordinary Individual well referenced by its parent (Part 1's

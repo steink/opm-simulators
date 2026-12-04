@@ -192,6 +192,7 @@ struct GroupTreeReopenThpMargin { static constexpr Scalar value = 0.0; };
 struct GroupTreeBranchFlattening { static constexpr bool value = true; };
 struct GroupTreeNodeFractionBlend { static constexpr bool value = true; };
 struct GroupTreeFlattening { static constexpr auto value = "envelope"; };
+struct GroupTreeWellSwitching { static constexpr bool value = false; };
 struct GroupTreeNodeFallbackFromWells { static constexpr bool value = true; };
 struct GroupTreeNetworkStep { static constexpr auto value = "full"; };
 template<class Scalar>
@@ -487,6 +488,10 @@ public:
     /// Group-tree network solver: how tubing curves and branch tables steeper
     /// than their slope limit are flattened: "interval" or "envelope".
     std::string group_tree_flattening_;
+
+    /// Group-tree network solver: switch wells between their group share and
+    /// their THP row inside the solve, with each group's lambda clamped.
+    bool group_tree_well_switching_;
 
     /// Step control of the group-tree network Newton solve: "full" or
     /// "linesearch" (backtracking on the residual norm).

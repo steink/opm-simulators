@@ -178,6 +178,10 @@ public:
         std::optional<IndividualLimits> own_limits;
         int group_node = -1;
         Scalar group_guide_rate = 0;
+        // Its THP is its network node's pressure (WellNetworkData::network_thp):
+        // with setWellSwitching(), a Group well with a tubing table can then
+        // switch to its THP row.
+        bool network_thp = false;
     };
 
     /// One Active node from ProdGroupTreeBalancer::extractFlatNetworkInput():
@@ -270,6 +274,15 @@ public:
     /// than their limit: per FLO interval (default) or as the continuous lower
     /// envelope (detail::Flattening).
     void setFlattening(const detail::Flattening flattening) { flattening_ = flattening; }
+
+    /// Switch each well between its group share and its THP row inside the
+    /// solve (per_well_switching.md, C1): a Group well with a network THP
+    /// (Well::network_thp) and a tubing table, and a Thp member of an Active
+    /// node available for group control there (Well::group_node, from
+    /// setSwitchingData()), take whichever of the two binds at every iterate
+    /// (updateControls()). Each Active node's lambda is then clamped to
+    /// [0, lambda_sat] (groupPiece()). Read by finalize().
+    void setWellSwitching(const bool on) { well_switching_ = on; }
 
     /// The data per-well switching needs (Well::own_limits, group_node,
     /// group_guide_rate), after the wells and Active nodes are in place:
@@ -568,6 +581,7 @@ public:
             well.explicit_fractions = wd.explicit_fractions;
             well.reference_q = wd.reference_q;
             well.start_bhp = wd.bhp;
+            well.network_thp = wd.network_thp;
             if (wd.phase_share.has_value()) {
                 applyPhaseShare(well, *wd.phase_share);
             }
@@ -710,18 +724,72 @@ public:
 
     void finalize()
     {
+        // Wells that switch between their group share and their THP row
+        // (setWellSwitching()); a switchable Group well needs what a Thp well
+        // has for its THP row.
+        switchable_.assign(wells_.size(), false);
+        on_group_.assign(wells_.size(), false);
+        thp_bound_q_.assign(wells_.size(), std::array<Scalar, NP>{});
+        thp_bound_bhp_.assign(wells_.size(), Scalar{0});
+        for (int w = 0; w < numWells(); ++w) {
+            auto& well = wells_[w];
+            on_group_[w] = well.kind == WellKind::Group;
+            if (!well_switching_) {
+                continue;
+            }
+            const bool has_thp = well.kind == WellKind::Thp
+                || (well.kind == WellKind::Group && well.network_thp && well.node > 0 && well.vfp_table != NoTable
+                    && falls(well));
+            const bool has_group = well.kind == WellKind::Group
+                || (well.kind == WellKind::Thp && !well.reopen_candidate && well.group_node >= 0
+                    && well.group_guide_rate > Scalar{0});
+            switchable_[w] = has_thp && has_group;
+            if (switchable_[w] && well.kind == WellKind::Group) {
+                well.ipr_slope_limit = iprSlopeLimit(well);
+            }
+        }
+
         lambda_slot_.assign(activeNodes_.size(), -1);
         num_lambdas_ = 0;
         for (std::size_t k = 0; k < activeNodes_.size(); ++k) {
-            if (!activeNodes_[k].own_wells.empty()) {
+            bool switchable_member = false;
+            for (const auto& [w, eff] : activeNodes_[k].member_wells) {
+                switchable_member = switchable_member
+                    || (switchable_[w] && wells_[w].group_node == static_cast<int>(k));
+            }
+            if (!activeNodes_[k].own_wells.empty() || switchable_member) {
                 lambda_slot_[k] = num_lambdas_++;
             }
         }
         thp_capped_.assign(wells_.size(), false);
-        for (auto& well : wells_) {
-            if (well.kind == WellKind::Thp) {
-                well.bhp_shutin = shutInBhp(well);
+        for (int w = 0; w < numWells(); ++w) {
+            if (wells_[w].kind == WellKind::Thp || switchable_[w]) {
+                wells_[w].bhp_shutin = shutInBhp(wells_[w]);
             }
+        }
+
+        // Each Active node's wells that can be on its group share, with
+        // their efficiency in its sum and their guide rate, and the slope of
+        // its clamped row (groupPiece()).
+        group_members_.assign(activeNodes_.size(), {});
+        clamp_slope_.assign(activeNodes_.size(), Scalar{0});
+        lambda_sat_.assign(activeNodes_.size(), std::numeric_limits<Scalar>::max());
+        group_piece_.assign(activeNodes_.size(), GroupPiece::Sum);
+        for (int k = 0; k < numActiveNodes(); ++k) {
+            const auto& a = activeNodes_[k];
+            for (const int w : a.own_wells) {
+                group_members_[k].push_back({w, targetEfficiency(w)});
+            }
+            for (const auto& [w, eff] : a.member_wells) {
+                if (switchable_[w] && wells_[w].group_node == k) {
+                    group_members_[k].push_back({w, eff});
+                }
+            }
+            Scalar sum = 0;
+            for (const auto& [w, eff] : group_members_[k]) {
+                sum += eff * groupGuideRate(w);
+            }
+            clamp_slope_[k] = sum / ((a.target > Scalar{0}) ? a.target : Scalar{1});
         }
 
         // Topology and column lookups, so residual() and jacobian() need not
@@ -1115,9 +1183,9 @@ private:
     {
         const auto& a = activeNodes_[k];
         const auto weights = phaseWeights(a.mode, a.resv_coeff);
-        for (const int w : a.own_wells) {
-            if (wells_[w].guide_rate > Scalar{0}) {
-                return projectOnMode(q[w], weights) / wells_[w].guide_rate;
+        for (const auto& [w, eff] : group_members_[k]) {
+            if (on_group_[w] && groupGuideRate(w) > Scalar{0}) {
+                return projectOnMode(q[w], weights) / groupGuideRate(w);
             }
         }
         return std::nullopt;
@@ -1385,6 +1453,13 @@ public:
         }
     }
 
+    /// Well \p well's IPR gives a FLO that falls with its bhp.
+    bool falls(const Well& well) const
+    {
+        const auto& table = props_->getTable(well.vfp_table);
+        return detail::getFlo(table, well.ipr_b[kWater], well.ipr_b[kOil], well.ipr_b[kGas]) < Scalar{0};
+    }
+
     std::optional<Scalar> iprSlopeLimit(const Well& well) const
     {
         const auto& table = props_->getTable(well.vfp_table);
@@ -1422,8 +1497,8 @@ public:
         Scalar worst_gap = Scalar{0};
         for (std::size_t w = 0; w < wells_.size(); ++w) {
             const auto& well = wells_[w];
-            if (well.kind != WellKind::Thp || !well.ipr_slope_limit.has_value()
-                || well.reopen_candidate) {
+            if ((well.kind != WellKind::Thp && !switchable_[w]) || on_group_[w]
+                || !well.ipr_slope_limit.has_value() || well.reopen_candidate) {
                 continue;
             }
             const Scalar thp = result.node_pressure[well.node];
@@ -1470,8 +1545,8 @@ public:
             }
             const auto& a = activeNodes_[k];
             Scalar guide_sum = 0;
-            for (const int w : a.own_wells) {
-                guide_sum += targetEfficiency(w) * wells_[w].guide_rate;
+            for (const auto& [w, eff] : group_members_[k]) {
+                guide_sum += eff * groupGuideRate(w);
             }
             x[lambdaIdx(k)] = (guide_sum > Scalar{0}) ? a.target / guide_sum : Scalar{0};
         }
@@ -1570,6 +1645,16 @@ public:
                 continue;   // dropped: empty own_wells, nothing to adjust -- see finalize()
             }
             const auto& a = activeNodes_[k];
+            switch (group_piece_[k]) {
+            case GroupPiece::Saturated:
+                r[lambdaIdx(k)] = clamp_slope_[k] * (x[lambdaIdx(k)] - lambda_sat_[k]);
+                continue;
+            case GroupPiece::Zero:
+                r[lambdaIdx(k)] = clamp_slope_[k] * x[lambdaIdx(k)];
+                continue;
+            case GroupPiece::Sum:
+                break;
+            }
             const auto weights = phaseWeights(a.mode, a.resv_coeff);
             const Scalar sum = activeNodeTotal(k, x, weights);
             const Scalar scale = (a.target > Scalar{0}) ? a.target : Scalar{1};
@@ -1579,11 +1664,10 @@ public:
         // Thp-well rows -- see thpWellResidualRow() for what each one is --
         // and Group-well rows (groupWellResidualRow()).
         for (int w = 0; w < numWells(); ++w) {
-            if (wells_[w].kind == WellKind::Thp) {
-                r[bhpIdx(w)] = thpWellResidualRow(w, x);
-            } else if (wells_[w].kind == WellKind::Group) {
-                r[bhpIdx(w)] = groupWellResidualRow(w, x);
+            if (wells_[w].kind == WellKind::Pinned) {
+                continue;
             }
+            r[bhpIdx(w)] = on_group_[w] ? groupWellResidualRow(w, x) : thpWellResidualRow(w, x);
         }
         return r;
     }
@@ -1598,15 +1682,38 @@ public:
         return (x[bhpIdx(w)] - groupBhp(w, x)) / unit::barsa;
     }
 
-    /// The bhp at which Group well \p w's IPR gives guide_rate * lambda in
-    /// its Active node's mode (bhpFromTarget()).
+    /// The bhp at which well \p w's IPR gives its share of its Active
+    /// node's target, guide rate * lambda, in the node's mode
+    /// (bhpFromTarget()): a Group well's own node, or the node a switchable
+    /// Thp well follows on its group share.
     Scalar groupBhp(const int w, const State& x) const
     {
-        const auto& well = wells_[w];
-        const auto& a = activeNodes_[well.active_node];
-        return bhpFromTarget(well, phaseWeights(a.mode, a.resv_coeff),
-                             well.guide_rate * x[lambdaIdx(well.active_node)]);
+        const int k = groupNode(w);
+        const auto& a = activeNodes_[k];
+        return bhpFromTarget(wells_[w], phaseWeights(a.mode, a.resv_coeff), groupGuideRate(w) * x[lambdaIdx(k)]);
     }
+
+    /// The Active node and the guide rate of well \p w on its group share.
+    int groupNode(const int w) const
+    {
+        return wells_[w].kind == WellKind::Group ? wells_[w].active_node : wells_[w].group_node;
+    }
+    Scalar groupGuideRate(const int w) const
+    {
+        return wells_[w].kind == WellKind::Group ? wells_[w].guide_rate : wells_[w].group_guide_rate;
+    }
+
+    /// Which piece Active node \p k's row is on (setWellSwitching()):
+    /// lambda = clamp(lambda_T, 0, lambda_sat), lambda_T meeting the target.
+    ///  - Sum: (sum - target) / target, lambda meets the target;
+    ///  - Saturated: s (lambda - lambda_sat): every well that can be on the
+    ///    group share is at its THP bound, and the members cannot meet the
+    ///    target (lambda_sat lagged, from the iterate's THP bounds);
+    ///  - Zero: s lambda: the members not on the group share exceed the
+    ///    target by themselves.
+    /// s = sum(efficiency * guide rate) / target. Without switching: Sum.
+    enum class GroupPiece { Sum, Saturated, Zero };
+    GroupPiece groupPiece(const int k) const { return group_piece_[k]; }
 
     /// This well's own bhp against what the tubing table says it needs at
     /// its node's pressure -- its thp -- for the rate its own IPR gives it
@@ -1689,9 +1796,14 @@ public:
             }
         }
 
-        // Target rows: linear, see buildRateDerivatives().
+        // Target rows: linear, see buildRateDerivatives(); a clamped piece
+        // (groupPiece()) is linear in lambda alone.
         for (int k = 0; k < numActiveNodes(); ++k) {
             if (lambda_slot_[k] < 0) {
+                continue;
+            }
+            if (group_piece_[k] != GroupPiece::Sum) {
+                J(lambdaIdx(k), lambdaIdx(k)) += clamp_slope_[k];
                 continue;
             }
             for (const auto& [col, c] : target_jac_[k]) {
@@ -1699,28 +1811,29 @@ public:
             }
         }
 
-        // Group-well rows: (bhp - (g * lambda - A) / B) / bar, A and B the
-        // IPR projected on the node's mode (bhpFromTarget(), which gives 0
-        // where B is 0).
+        // Rows of wells on their group share: (bhp - (g * lambda - A) / B) /
+        // bar, A and B the IPR projected on the node's mode (bhpFromTarget(),
+        // which gives 0 where B is 0).
         for (int w = 0; w < numWells(); ++w) {
             const auto& well = wells_[w];
-            if (well.kind != WellKind::Group) {
+            if (well.kind == WellKind::Pinned || !on_group_[w]) {
                 continue;
             }
             const int row = bhpIdx(w);
             J(row, row) += Scalar{1} / bar;
-            const auto& a = activeNodes_[well.active_node];
+            const int k = groupNode(w);
+            const auto& a = activeNodes_[k];
             const Scalar B = projectOnMode(well.ipr_b, phaseWeights(a.mode, a.resv_coeff));
             if (B != Scalar{0}) {
-                J(row, lambdaIdx(well.active_node)) -= well.guide_rate / B / bar;
+                J(row, lambdaIdx(k)) -= groupGuideRate(w) / B / bar;
             }
         }
 
-        // Thp-well rows: (bhp - table~(p_node, q_w(bhp))) / bar, or the
-        // shut-in pin (bhp - bhp_shutin) / bar while capped.
+        // THP rows: (bhp - table~(p_node, q_w(bhp))) / bar, or the shut-in
+        // pin (bhp - bhp_shutin) / bar while capped.
         for (int w = 0; w < numWells(); ++w) {
             const auto& well = wells_[w];
-            if (well.kind != WellKind::Thp) {
+            if (well.kind == WellKind::Pinned || on_group_[w]) {
                 continue;
             }
             const int row = bhpIdx(w);
@@ -1760,7 +1873,7 @@ public:
     {
         bool moved = false;
         for (int w = 0; w < numWells(); ++w) {
-            if (wells_[w].kind != WellKind::Thp) { continue; }
+            if (wells_[w].kind != WellKind::Thp && !switchable_[w]) { continue; }
             const auto& well = wells_[w];
             // Capped when the tubing needs at least the shut-in bhp at
             // (next to) zero rate, decided at every iterate so that the cap
@@ -1779,15 +1892,161 @@ public:
                 >= well.bhp_shutin;
             moved = moved || (capped != thp_capped_[w]);
             thp_capped_[w] = capped;
+            if (!switchable_[w]) {
+                continue;
+            }
+            // Group share or THP row: whichever bound on the bhp is higher --
+            // the smaller rate -- binds: the THP row's root at the node
+            // pressure (the shut-in bhp while capped), or the bhp of the
+            // group share at lambda. Within a tolerance the branch is kept: at
+            // saturation lambda sits where the last well's two bounds are
+            // equal, and round-off would flip it back and forth.
+            const auto at_thp = operatingPointAtThp(well, thp);
+            thp_bound_q_[w] = at_thp.second;
+            thp_bound_bhp_[w] = at_thp.first;
+            const Scalar b_group = groupBhp(w, x);
+            const Scalar tie = Scalar{1.0e-6} * unit::barsa;
+            const bool on_group = on_group_[w] ? !(b_group < at_thp.first - tie) : (b_group > at_thp.first + tie);
+            moved = moved || (on_group != on_group_[w]);
+            on_group_[w] = on_group;
+        }
+        if (well_switching_) {
+            for (int k = 0; k < numActiveNodes(); ++k) {
+                if (lambda_slot_[k] < 0) {
+                    continue;
+                }
+                const GroupPiece piece = clampPiece(k, x);
+                moved = moved || (piece != group_piece_[k]);
+                group_piece_[k] = piece;
+            }
         }
         return moved;
+    }
+
+    /// With setWellSwitching(): the fraction of \p dx to just past the first
+    /// switch of a switchable well's branch predicted along it -- its group
+    /// share's bound crossing its THP bound, its THP bound reaching its
+    /// shut-in bhp (capped), or a capped well's cap test turning -- each
+    /// linear in the step: the group share's bound in lambda, the THP bound
+    /// in the node pressure through its implicit derivative (the THP row's
+    /// derivatives at the bound from updateControls()), the cap test's
+    /// margin in the node pressure. Near a lift cliff a well's flow changes
+    /// quickly with its THP, and a full step jumps over the narrow window
+    /// in which it is on its THP row.
+    Scalar stepToSwitch(const State& x, const State& dx) const override
+    {
+        if (!well_switching_) {
+            return Scalar{1};
+        }
+        Scalar first = std::numeric_limits<Scalar>::max();
+        // value + alpha * rate reaches zero ahead of the iterate. A switch
+        // predicted within kNear of it is that of a well on its switching
+        // point (at a tie of its two bounds): stopping there again and again
+        // would keep the rest of the step from ever being taken.
+        constexpr Scalar kNear = Scalar{0.01};
+        const auto consider = [&first](const Scalar value, const Scalar rate) {
+            if (rate != Scalar{0}) {
+                const Scalar alpha = -value / rate;
+                if (alpha > kNear) {
+                    first = std::min(first, alpha);
+                }
+            }
+        };
+        const auto ratesAt = [](const Well& well, const Scalar bhp) {
+            std::array<Scalar, NP> q{};
+            for (int p = 0; p < NP; ++p) {
+                q[p] = well.ipr_a[p] + well.ipr_b[p] * bhp;
+            }
+            return q;
+        };
+        for (int w = 0; w < numWells(); ++w) {
+            if (!switchable_[w]) {
+                continue;
+            }
+            const auto& well = wells_[w];
+            const Scalar p = x[pIdx(well.node)];
+            const Scalar dp = dx[pIdx(well.node)];
+            const Scalar b_thp = thp_bound_bhp_[w];
+            Scalar db_thp = 0;
+            if (!thp_capped_[w]) {
+                // The THP row bhp - T(p, q(bhp)) + dp_vfp at its root: dbhp/dp.
+                const auto q = ratesAt(well, b_thp);
+                const auto t = tableLookup(well.vfp_table, p, q, well.alq, well.ipr_slope_limit,
+                                           wellFractions(well, q));
+                const Scalar drow_dbhp = Scalar{1}
+                    - (t.dq[kOil] * well.ipr_b[kOil] + t.dq[kWater] * well.ipr_b[kWater]
+                       + t.dq[kGas] * well.ipr_b[kGas]);
+                if (drow_dbhp > Scalar{0}) {
+                    db_thp = t.dthp / drow_dbhp * dp;
+                }
+                consider(b_thp - well.bhp_shutin, db_thp);
+            } else {
+                // updateControls()'s cap test: the tubing just off the cap
+                // needs at least the shut-in bhp.
+                const auto q = ratesAt(well, well.bhp_shutin - Scalar{1.0e-3} * unit::barsa);
+                const auto t = tableLookup(well.vfp_table, p, q, well.alq, well.ipr_slope_limit,
+                                           wellFractions(well, q));
+                consider(t.value - well.vfp_dp - well.bhp_shutin, t.dthp * dp);
+            }
+            const int k = groupNode(w);
+            const auto& a = activeNodes_[k];
+            const Scalar B = projectOnMode(well.ipr_b, phaseWeights(a.mode, a.resv_coeff));
+            const Scalar db_group = (B != Scalar{0}) ? groupGuideRate(w) / B * dx[lambdaIdx(k)] : Scalar{0};
+            consider(groupBhp(w, x) - b_thp, db_group - db_thp);
+        }
+        if (!(first < Scalar{1})) {
+            return Scalar{1};
+        }
+        // Just past the switch, and never less than kFloor of the step.
+        constexpr Scalar kFloor = Scalar{0.05};
+        return std::min(Scalar{1}, std::max(Scalar{1.1} * first, kFloor));
+    }
+
+    /// Active node \p k's piece at \p x (groupPiece()), and its lambda_sat
+    /// from the THP bounds updateControls() just found: the lambda at which
+    /// every well that can be on the group share reaches its THP bound,
+    /// none (the largest Scalar) if one of them has no THP row.
+    GroupPiece clampPiece(const int k, const State& x)
+    {
+        const auto& a = activeNodes_[k];
+        const Scalar s = clamp_slope_[k];
+        if (!(s > Scalar{0})) {
+            return GroupPiece::Sum;
+        }
+        const auto weights = phaseWeights(a.mode, a.resv_coeff);
+        Scalar lambda_sat = 0;
+        bool bounded = true;
+        bool any_on_group = false;
+        for (const auto& [w, eff] : group_members_[k]) {
+            any_on_group = any_on_group || on_group_[w];
+            const Scalar g = groupGuideRate(w);
+            if (!switchable_[w] || !(g > Scalar{0})) {
+                bounded = false;
+                continue;
+            }
+            lambda_sat = std::max(lambda_sat, projectOnMode(thp_bound_q_[w], weights) / g);
+        }
+        lambda_sat_[k] = bounded ? lambda_sat : std::numeric_limits<Scalar>::max();
+        const Scalar lambda = x[lambdaIdx(k)];
+        const Scalar sum = (activeNodeTotal(k, x, weights) - a.target) / ((a.target > Scalar{0}) ? a.target
+                                                                                              : Scalar{1});
+        if (!any_on_group) {
+            // Nothing ties lambda to the sum: at lambda_sat while the
+            // members cannot meet the target, at zero while they exceed it.
+            return (sum < Scalar{0} && bounded) ? GroupPiece::Saturated : GroupPiece::Zero;
+        }
+        const Scalar saturated = bounded ? s * (lambda - lambda_sat) : std::numeric_limits<Scalar>::lowest();
+        if (std::max(sum, saturated) > s * lambda) {
+            return GroupPiece::Zero;
+        }
+        return (sum >= saturated) ? GroupPiece::Sum : GroupPiece::Saturated;
     }
     char controlLetter(const int w) const override
     {
         switch (wells_[w].kind) {
         case WellKind::Pinned: return 'P';
-        case WellKind::Group:  return 'G';
-        case WellKind::Thp:    return thp_capped_[w] ? 'C' : 'T';
+        case WellKind::Group:
+        case WellKind::Thp:    return on_group_[w] ? 'G' : (thp_capped_[w] ? 'C' : 'T');
         }
         return '?';
     }
@@ -1802,7 +2061,7 @@ public:
         State limited = dx;
         for (int w = 0; w < numWells(); ++w) {
             const auto& well = wells_[w];
-            if (well.kind != WellKind::Thp) { continue; }
+            if (well.kind != WellKind::Thp && !switchable_[w]) { continue; }
             const int idx = bhpIdx(w);
             if (x[idx] + limited[idx] > well.bhp_shutin) {
                 limited[idx] = well.bhp_shutin - x[idx];
@@ -2112,6 +2371,19 @@ private:
     std::vector<std::optional<std::array<Scalar, 2>>> node_explicit_fractions_{std::nullopt};   // see setNodeExplicitFractions()
     bool node_fraction_blend_ = false;         // see setNodeFractionBlend()
     detail::Flattening flattening_ = detail::Flattening::Interval;   // see setFlattening()
+    bool well_switching_ = false;                // see setWellSwitching()
+    // Set by finalize(), updated by updateControls() (setWellSwitching()):
+    // which wells switch, which are on their group share, each Active node's
+    // wells that can be, its clamp slope, its lagged lambda_sat and its piece.
+    std::vector<bool> switchable_;
+    std::vector<bool> on_group_;
+    struct GroupMember { int well; Scalar efficiency; };
+    std::vector<std::vector<GroupMember>> group_members_;
+    std::vector<Scalar> clamp_slope_;
+    std::vector<Scalar> lambda_sat_;
+    std::vector<GroupPiece> group_piece_;
+    std::vector<std::array<Scalar, NP>> thp_bound_q_;   // a switchable well's rates at its THP bound
+    std::vector<Scalar> thp_bound_bhp_;                  // and its bhp there (updateControls())
     bool node_fallback_from_wells_ = false;    // see setNodeFallbackFromWells()
     std::vector<std::optional<Scalar>> fixed_pressure_{std::nullopt};   // parallel to nodes_; see setFixedPressure()
     std::vector<Well> wells_;
