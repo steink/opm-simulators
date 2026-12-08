@@ -1414,6 +1414,7 @@ list (APPEND PUBLIC_HEADER_FILES
   opm/simulators/wells/GroupEconomicLimitsChecker.hpp
   opm/simulators/wells/GroupState.hpp
   opm/simulators/wells/GroupStateHelper.hpp
+  opm/simulators/wells/GroupTreeWellModel.hpp
   opm/simulators/wells/GuideRateHandler.hpp
   opm/simulators/wells/InjectedPhase.hpp
   opm/simulators/wells/MSWellHelpers.hpp

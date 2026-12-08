@@ -19,6 +19,7 @@
 #ifndef OPM_NETWORK_GROUP_TREE_SYSTEM_HEADER_INCLUDED
 #define OPM_NETWORK_GROUP_TREE_SYSTEM_HEADER_INCLUDED
 
+#include <opm/simulators/wells/GroupTreeWellModel.hpp>
 #include <opm/simulators/wells/NetworkSolve.hpp>
 #include <opm/simulators/wells/ProdGroupTreeBalancer.hpp>
 #include <opm/simulators/wells/VFPProdProperties.hpp>
@@ -80,26 +81,13 @@ public:
 
     enum class WellKind { Pinned, Group, Thp };
 
-    /// A well's own limits (checkCategorization(), Well::own_limits), in SI
-    /// units.
-    struct IndividualLimits
-    {
-        /// Its rate limits: the mode (ORAT, WRAT, GRAT, LRAT or RESV) and
-        /// the limit, production positive.
-        std::vector<std::pair<::Opm::Well::ProducerCMode, Scalar>> rates;
-        std::array<Scalar, NP> resv_coeff{};   // for a RESV limit
-        std::optional<Scalar> bhp;             // its BHP limit
-    };
+    /// A well's model (IPR, tubing curve, own limits): GroupTreeWellModel.hpp.
+    using Model = GroupTreeWellModel<Scalar>;
+    using IndividualLimits = typename Model::IndividualLimits;
+    using OwnBound = typename Model::OwnBound;
 
-    /// The bound a well's own limits put on its bhp (ownBound()), and the
-    /// limit that attains it: a rate mode, or BHP.
-    struct OwnBound
-    {
-        Scalar bhp;
-        ::Opm::Well::ProducerCMode mode;
-    };
-
-    struct Well
+    /// A well: its model, and its role in this solve.
+    struct Well : Model
     {
         std::string name;
         int node = 0;                     // index into nodes_: this well's own network node
@@ -117,42 +105,6 @@ public:
         int active_node = -1;             // Group only: index into activeNodes_
         Scalar guide_rate = 0;            // Group only: q_target_mode = guide_rate * lambda
 
-        // Group and Thp both need the tubing/IPR data to fill in bhp and the
-        // other two phases; Pinned does not (its q is already fully known).
-        int vfp_table = NoTable;
-        Scalar alq = 0;
-        // The tubing table's datum depth vs. the well's reference depth: the
-        // well's bhp is the table's value minus this (as in the well's own
-        // solve and NetworkProductionSystem). Thp wells only.
-        Scalar vfp_dp = 0;
-        std::array<Scalar, NP> ipr_a{};
-        std::array<Scalar, NP> ipr_b{};   // q_p = ipr_a[p] + ipr_b[p] * bhp
-
-        // Thp only: the bhp at which every phase's IPR rate is exactly zero
-        // (the reservoir's own shut-in pressure) -- set by finalize(), not the
-        // caller. A Newton step is never allowed to push this well's bhp past
-        // it (limitStep()): beyond this point every phase rate is negative,
-        // which is not a real operating point for a production well and is
-        // not something the tubing table is meaningful for either. Once the
-        // *current* iterate sits at or past it, updateControls() switches
-        // this well's own row to bhp - bhp_shutin = 0 (decoupled from thp)
-        // instead of the usual tubing-curve equation -- see residual().
-        Scalar bhp_shutin = 0;
-
-        // Thp only, and optional even then: Part 3's cliff protection, as the
-        // steepest d(bhp)/d(FLO) this well's own tubing curve is allowed to
-        // have before it is flattened -- the well's own IPR slope in that
-        // same (table-oriented, positive-FLO) sense, plus a margin. Passed
-        // straight to VFPProdProperties::bhp_with_slope_limit(); see
-        // detail::SlopeLimit for what the flattening does and why.
-        //
-        // Unset means "use the real table directly, unflattened" -- the only
-        // behaviour before this field existed, still exercised by every
-        // earlier Thp test in test_networkgrouptreesystem.cpp, and still a
-        // legitimate choice for a well known not to have a lift cliff. See
-        // thpWellResidualRow().
-        std::optional<Scalar> ipr_slope_limit;
-
         // Thp only: a stopped well offered for reopening (addReopenCandidate()).
         // Its ipr_a/b are its trial IPR; it starts at bhp_shutin (rate 0), so
         // the solve itself decides whether its node pressure lets it flow --
@@ -166,26 +118,16 @@ public:
         // a start at the cap would never leave it.
         Scalar start_bhp = 0;
 
-        // Set by applyPhaseShare(): the water and gas fractions (the table's
-        // WFR and GFR) of the well's fixed phase proportions, which its tubing
-        // lookups use at every FLO. Unset: the fractions of the iterate's own
-        // rates, and explicit_fractions below the table's first FLO value (as
-        // in the well's own solve).
-        std::optional<std::array<Scalar, 2>> fractions;
-        std::array<Scalar, 2> explicit_fractions{};
-
         // Rates (positive, [oil, water, gas]) that stand for this well when a
         // node's fallback fractions are mixed from its wells -- see finalize().
         std::array<Scalar, NP> reference_q{};
 
         // For switching a well between group share, THP and its own limits
         // inside the solve (per_well_switching.md, setWellSwitching()), set
-        // by setSwitchingData(). Its own limits
-        // (unset: none known), and, for a well available for group control
-        // under an Active node, that node (index into activeNodes_, -1: none)
-        // and its guide rate in the node's mode. A Group well's are its
-        // active_node and guide_rate.
-        std::optional<IndividualLimits> own_limits;
+        // by setSwitchingData() with Model::own_limits: for a well available
+        // for group control under an Active node, that node (index into
+        // activeNodes_, -1: none) and its guide rate in the node's mode. A
+        // Group well's are its active_node and guide_rate.
         int group_node = -1;
         Scalar group_guide_rate = 0;
         // Its THP is its network node's pressure (WellNetworkData::network_thp):
@@ -418,69 +360,8 @@ public:
     /// system, not a harmless one). Ancestors can still read its actual
     /// subtree total via activeNodeTotal() regardless of whether it has a
     /// row of its own.
-    /// The physical/network-side facts about a well that ProdGroupTreeBalancer's
-    /// FlatNetworkInput has no way to know, since it only ever sees the group
-    /// tree, not the network topology: which network node the well feeds into
-    /// (must already be in this system via addNode()), its tubing curve, and
-    /// its own network-branch efficiency (WEFAC as the *network* topology sees
-    /// it -- a separate scaling from a FlatWellShare/FlatChildRef's efficiency,
-    /// which is cumulative up the *group* tree; the two trees need not
-    /// coincide, so in general these differ). One entry per well named
-    /// anywhere in the FlatNetworkInput passed to populateFromFlatNetwork().
-    struct WellNetworkData
-    {
-        int node = 0;
-        Scalar efficiency = 1;
-        int vfp_table = NoTable;
-        Scalar alq = 0;
-        Scalar vfp_dp = 0;   // see Well::vfp_dp
-        std::array<Scalar, NP> ipr_a{};
-        std::array<Scalar, NP> ipr_b{};
-
-        // False for an open-but-not-flowing well -- most commonly one the well
-        // model has temporarily stopped (Well::Status::STOP, distinct from
-        // shut: still part of the system, still solved, just pinned at zero
-        // rate for now) -- with no usable linearised IPR to tie a group target
-        // or a THP row to. populateFromFlatNetwork() pins such a well at zero
-        // instead of building a Group/Thp row it has no real data for. A
-        // genuinely shut (or otherwise absent) well never reaches this struct
-        // at all -- see gatherWellNetworkDataForGroupTree()'s own doc comment.
-        bool has_ipr = true;
-
-        // Not used by populateFromFlatNetwork() itself -- this rides along
-        // because it comes from the same MPI-safe gather as everything else
-        // above (well->getDynamicThpLimit().has_value()), for the caller's
-        // own use building extractFlatNetworkInput()'s networkThpWells set
-        // before this struct even comes into play.
-        bool network_thp = false;
-
-        // Stopped (persistently or dynamically), and -- when has_trial_ipr --
-        // the flowing trial IPR the well model computed for it (stopped_ipr_a/b,
-        // in this struct's own sign convention), for addReopenCandidate(). Not
-        // used by populateFromFlatNetwork(): a stopped well is never in the
-        // balanced tree.
-        bool stopped = false;
-        bool has_trial_ipr = false;
-        std::array<Scalar, NP> trial_ipr_a{};
-        std::array<Scalar, NP> trial_ipr_b{};
-        Scalar trial_bhp = 0;   // the bhp the trial IPR was taken at; 0 if unknown
-
-        // The well's phase rates per unit of the table's FLO ([oil, water,
-        // gas], production positive), fixed for the solve: see
-        // applyPhaseShare(). Unset: per-phase IPRs as given.
-        std::optional<std::array<Scalar, NP>> phase_share;
-        // See Well::explicit_fractions, Well::reference_q.
-        std::array<Scalar, 2> explicit_fractions{};
-        // The well's own tubing lookup uses explicit_fractions: 0 not at all
-        // (the fractions of its rates), 1 below the table's first FLO value,
-        // 2 at every FLO (WVFPEXP, or the well's own switch to explicit
-        // lookups). Affects the lookup only, never the phase rates.
-        int explicit_lookup = 0;
-        std::array<Scalar, NP> reference_q{};
-        // The well's current bhp, if it flows (0 otherwise): where a Thp
-        // well starts (Well::start_bhp).
-        Scalar bhp = 0;
-    };
+    /// What the well model gathers about each well (GroupTreeWellModel.hpp).
+    using WellNetworkData = GroupTreeWellData<Scalar>;
 
     /// Add a stopped well as a reopen candidate (Well::reopen_candidate): a Thp
     /// well on its trial IPR at its own network node, counted in the sum of
@@ -492,20 +373,11 @@ public:
                             const Scalar efficiency)
     {
         Well well;
+        static_cast<Model&>(well) = curves().model(wd, /*trial=*/true);
         well.name = name;
         well.node = wd.node;
         well.efficiency = wd.efficiency;
-        well.vfp_table = wd.vfp_table;
-        well.alq = wd.alq;
-        well.vfp_dp = wd.vfp_dp;
-        well.ipr_a = wd.trial_ipr_a;
-        well.ipr_b = wd.trial_ipr_b;
-        well.explicit_fractions = wd.explicit_fractions;
         well.reference_q = wd.reference_q;
-        if (wd.phase_share.has_value()) {
-            applyPhaseShare(well, *wd.phase_share);
-        }
-        applyExplicitLookup(well, wd.explicit_lookup);
         well.kind = WellKind::Thp;
         well.ipr_slope_limit = iprSlopeLimit(well);
         well.reopen_candidate = true;
@@ -603,22 +475,13 @@ public:
         auto baseWell = [&](const std::string& name) {
             const auto& wd = wellNetworkData.at(name);
             Well well;
+            static_cast<Model&>(well) = curves().model(wd);
             well.name = name;
             well.node = wd.node;
             well.efficiency = wd.efficiency;
-            well.vfp_table = wd.vfp_table;
-            well.alq = wd.alq;
-            well.vfp_dp = wd.vfp_dp;
-            well.ipr_a = wd.ipr_a;
-            well.ipr_b = wd.ipr_b;
-            well.explicit_fractions = wd.explicit_fractions;
             well.reference_q = wd.reference_q;
             well.start_bhp = wd.bhp;
             well.network_thp = wd.network_thp;
-            if (wd.phase_share.has_value()) {
-                applyPhaseShare(well, *wd.phase_share);
-            }
-            applyExplicitLookup(well, wd.explicit_lookup);
             return well;
         };
 
@@ -968,38 +831,21 @@ public:
     }
 
     /// What well \p w's tubing can lift with its THP at \p p (its node's
-    /// pressure): its operating point on its IPR and its tubing curve, as
-    /// thpWellAtNodePressure() finds it for a Thp well, for a well of any kind
+    /// pressure): GroupTreeWellCurves::capacityAtThp(), for a well of any kind
     /// (a Group or Pinned well gets the shut-in bhp and the slope limit a Thp
-    /// well gets in finalize() and populateFromFlatNetwork()). A point found
-    /// only on the flattened curve (on_real_curve false) is not one the well
-    /// can operate at: it cannot lift at \p p. nullopt for a well without a
-    /// table or without an IPR whose FLO falls with bhp.
-    struct WellCapacity
-    {
-        Scalar bhp = 0;
-        std::array<Scalar, NP> q{};   // production positive, [oil, water, gas]
-        bool on_real_curve = true;
-    };
+    /// well gets in finalize() and populateFromFlatNetwork()).
+    using WellCapacity = typename GroupTreeWellCurves<Scalar>::WellCapacity;
     std::optional<WellCapacity> capacityAtNodePressure(const int w, const Scalar p) const
     {
-        Well well = wells_[w];
-        if (well.vfp_table == NoTable) {
+        Model well = wells_[w];
+        if (well.vfp_table == NoTable || !falls(well)) {
             return std::nullopt;
         }
-        const auto& table = props_->getTable(well.vfp_table);
-        if (!(detail::getFlo(table, well.ipr_b[kWater], well.ipr_b[kOil], well.ipr_b[kGas]) < Scalar{0})) {
-            return std::nullopt;
-        }
-        if (well.kind != WellKind::Thp) {
-            well.bhp_shutin = shutInBhp(well);
+        if (wells_[w].kind != WellKind::Thp) {
+            well.bhp_shutin = well.shutInBhp();
             well.ipr_slope_limit = iprSlopeLimit(well);
         }
-        WellCapacity out;
-        std::tie(out.bhp, out.q) = operatingPointAtThp(well, p);
-        out.on_real_curve = !well.ipr_slope_limit.has_value()
-            || slopeLimitedBhp(well, p, out.q).limit == detail::SlopeLimit::Unflattened;
-        return out;
+        return curves().capacityAtThp(well, p);
     }
 
     /// One way a solution contradicts the categorization it was solved with
@@ -1341,114 +1187,25 @@ private:
         return out;
     }
 
-    /// \p well's operating point with its THP at \p p: the root of its row on
-    /// the slope-limited tubing curve, or its shut-in cap, rates zero, where
-    /// it cannot lift at \p p. Its bhp and its rates ([oil, water, gas],
-    /// production positive). Uses well.bhp_shutin and well.ipr_slope_limit.
-    std::pair<Scalar, std::array<Scalar, NP>> operatingPointAtThp(const Well& well, const Scalar p) const
+    /// \p well's operating point with its THP at \p p
+    /// (GroupTreeWellCurves::operatingPointAtThp()).
+    std::pair<Scalar, std::array<Scalar, NP>> operatingPointAtThp(const Model& well, const Scalar p) const
     {
-        const auto ratesAt = [&well](const Scalar bhp) {
-            std::array<Scalar, NP> q{};
-            for (int ph = 0; ph < NP; ++ph) { q[ph] = well.ipr_a[ph] + well.ipr_b[ph] * bhp; }
-            return q;
-        };
-        const auto row = [&](const Scalar bhp) {
-            return bhp - (slopeLimitedBhp(well, p, ratesAt(bhp)).evaluation.value - well.vfp_dp);
-        };
-        Scalar hi = well.bhp_shutin - Scalar{1e-3} * unit::barsa;
-        if (row(hi) <= Scalar{0}) {
-            return {well.bhp_shutin, std::array<Scalar, NP>{}};
-        }
-        Scalar lo = hi;
-        Scalar step = unit::barsa;
-        while (lo > unit::barsa && row(lo) > Scalar{0}) {
-            hi = lo;
-            lo = std::max(lo - step, Scalar{1} * unit::barsa);
-            step *= 2;
-        }
-        for (int it = 0; it < 60; ++it) {
-            const Scalar mid = Scalar{0.5} * (lo + hi);
-            (row(mid) > Scalar{0} ? hi : lo) = mid;
-        }
-        const Scalar bhp = Scalar{0.5} * (lo + hi);
-        auto q = ratesAt(bhp);
-        for (auto& v : q) { v = std::max(v, Scalar{0}); }
-        return {bhp, q};
+        return curves().operatingPointAtThp(well, p);
     }
 
-    /// Well \p w's THP bound at node pressure \p p (setContinuousRows()): the
-    /// root of its row on its slope-limited tubing curve, as
-    /// operatingPointAtThp() finds it, here by Newton within a bracket from
-    /// the last bound's bhp; its rates there (production positive), and the
-    /// bhp's derivative in p, dthp / (1 - dT/dbhp) by the implicit function
-    /// theorem on the row. Capped, where it cannot lift at p: the shut-in
-    /// bhp, rates and derivative zero.
-    struct ThpBound
-    {
-        Scalar bhp = 0;
-        std::array<Scalar, NP> q{};
-        Scalar dbhp_dp = 0;
-        bool capped = false;
-    };
+    /// Well \p w's THP bound at node pressure \p p (setContinuousRows(),
+    /// GroupTreeWellCurves::thpBound()), from the last bound's bhp, cached
+    /// per node pressure.
+    using ThpBound = typename GroupTreeWellCurves<Scalar>::ThpBound;
     ThpBound thpBound(const int w, const Scalar p) const
     {
         auto& cache = thp_bound_cache_[w];
         if (cache.valid && cache.p == p) {
             return cache.bound;
         }
-        const auto& well = wells_[w];
-        const auto ratesAt = [&well](const Scalar bhp) {
-            std::array<Scalar, NP> q{};
-            for (int ph = 0; ph < NP; ++ph) { q[ph] = well.ipr_a[ph] + well.ipr_b[ph] * bhp; }
-            return q;
-        };
-        // The row bhp - (T~(p, q(bhp)) - dp_vfp), which rises with bhp on the
-        // slope-limited curve, its slope and its derivative in p.
-        struct Point { Scalar row; Scalar slope; Scalar dp; };
-        const auto at = [&](const Scalar bhp) {
-            const auto q = ratesAt(bhp);
-            const auto t = tableLookup(well.vfp_table, p, q, well.alq, well.ipr_slope_limit,
-                                       wellFractions(well, q));
-            const Scalar dtable_dbhp = t.dq[kOil] * well.ipr_b[kOil]
-                + t.dq[kWater] * well.ipr_b[kWater] + t.dq[kGas] * well.ipr_b[kGas];
-            return Point{bhp - (t.value - well.vfp_dp), Scalar{1} - dtable_dbhp, -t.dthp};
-        };
-        ThpBound out;
-        Scalar hi = well.bhp_shutin - Scalar{1e-3} * unit::barsa;
-        if (at(hi).row <= Scalar{0}) {
-            out.bhp = well.bhp_shutin;
-            out.capped = true;
-        } else {
-            // row(lo) <= 0 < row(hi) once lo is known; until then lo is the
-            // floor operatingPointAtThp() searches down to.
-            const Scalar floor = unit::barsa;
-            const Scalar tol = Scalar{1e-9} * unit::barsa;
-            Scalar lo = floor;
-            bool lo_known = false;
-            Scalar bhp = cache.valid ? std::clamp(cache.bound.bhp, floor, hi) : hi;
-            Point pt = at(bhp);
-            for (int it = 0; it < 100; ++it) {
-                (pt.row > Scalar{0} ? hi : lo) = bhp;
-                lo_known = lo_known || !(pt.row > Scalar{0});
-                if (std::abs(pt.row) <= tol || (lo_known && hi - lo <= tol)
-                    || (!lo_known && bhp <= floor)) {
-                    // The last: the root is below the floor, which is kept,
-                    // as operatingPointAtThp() keeps it.
-                    break;
-                }
-                Scalar next = (pt.slope > Scalar{0}) ? bhp - pt.row / pt.slope : lo;
-                if (!(next > lo && next < hi)) {
-                    next = lo_known ? Scalar{0.5} * (lo + hi) : lo;
-                }
-                bhp = next;
-                pt = at(bhp);
-            }
-            out.bhp = bhp;
-            out.q = ratesAt(bhp);
-            for (auto& v : out.q) { v = std::max(v, Scalar{0}); }
-            // row(b(p), p) = 0: db/dp = -(drow/dp) / (drow/dbhp).
-            out.dbhp_dp = (pt.slope > Scalar{0}) ? -pt.dp / pt.slope : Scalar{0};
-        }
+        const auto start = cache.valid ? std::optional<Scalar>(cache.bound.bhp) : std::nullopt;
+        const auto out = curves().thpBound(wells_[w], p, start);
         cache = ThpBoundCache{true, p, out};
         return out;
     }
@@ -1604,79 +1361,15 @@ public:
     const std::vector<ActiveNode>& activeNodes() const { return activeNodes_; }
     Scalar terminalPressure() const { return terminal_pressure_; }
 
-    /// The steepest d(bhp)/d(FLO) \p well's tubing curve may have before
-    /// bhp_with_slope_limit() flattens it -- the well's own IPR slope in that
-    /// same sense, with a margin. Along the IPR, FLO = flo(ipr_a + ipr_b*bhp),
-    /// and flo() is a selection/sum of the phase rates, so d(FLO)/d(bhp) is
-    /// just flo(ipr_b) -- negative for a producer, hence a negative limit.
-    ///
-    /// The margin is relative rather than an absolute pressure-per-rate
-    /// epsilon: a curve exactly parallel to the IPR admits no unique crossing
-    /// either, and "within 5% of the IPR's own slope" scales with the well
-    /// instead of needing to be tuned per deck -- and needs no unit
-    /// conversion to get wrong. nullopt for a well whose own phase mix
-    /// registers as no FLO at all on this table: nothing to limit against, so
-    /// it keeps the unflattened curve.
-    ///
-    /// populateFromFlatNetwork() sets Well::ipr_slope_limit from this for
-    /// every Thp well it builds; it is public so that a hand-built well (the
-    /// tests) can be given the same limit the real path would compute.
-    /// Give \p well one IPR in its table's FLO with fixed phase proportions:
-    /// FLO = a_FLO + b_FLO * bhp (the per-phase coefficients combined as the
-    /// table's FLO combines rates) and q_p = share[p] * FLO, with share the
-    /// phase rates per unit of FLO. Its rates, its node's flow and its tubing
-    /// lookups (Well::fractions) then all have one composition at every bhp,
-    /// so the FLO-based slope limit keeps its row monotone, and all phases
-    /// reach zero at one shut-in bhp. The price is that the composition does
-    /// not change with the rate, as the well's own inflow can -- the outer
-    /// rounds correct it from a new start point.
-    void applyPhaseShare(Well& well, const std::array<Scalar, NP>& share) const
-    {
-        const auto& table = props_->getTable(well.vfp_table);
-        const Scalar a_flo = detail::getFlo(table, well.ipr_a[kWater], well.ipr_a[kOil], well.ipr_a[kGas]);
-        const Scalar b_flo = detail::getFlo(table, well.ipr_b[kWater], well.ipr_b[kOil], well.ipr_b[kGas]);
-        for (int p = 0; p < NP; ++p) {
-            well.ipr_a[p] = share[p] * a_flo;
-            well.ipr_b[p] = share[p] * b_flo;
-        }
-        // getWFR()/getGFR() take opm's production-negative rates.
-        well.fractions = std::array<Scalar, 2>{
-            detail::getWFR(table, -share[kWater], -share[kOil], -share[kGas]),
-            detail::getGFR(table, -share[kWater], -share[kOil], -share[kGas])};
-    }
-
-    /// The tubing lookup of a well whose own uses explicit fractions at every
-    /// FLO (WellNetworkData::explicit_lookup == 2): explicit_fractions. Below
-    /// the first FLO value only (== 1), the fixed fractions of its shares are
-    /// kept: switching to the explicit ones at that FLO value would put a jump
-    /// into the curve the network solve works on.
-    static void applyExplicitLookup(Well& well, const int explicit_lookup)
-    {
-        if (explicit_lookup == 2) {
-            well.fractions = well.explicit_fractions;
-        }
-    }
-
     /// Well \p well's IPR gives a FLO that falls with its bhp.
-    bool falls(const Well& well) const
-    {
-        const auto& table = props_->getTable(well.vfp_table);
-        return detail::getFlo(table, well.ipr_b[kWater], well.ipr_b[kOil], well.ipr_b[kGas]) < Scalar{0};
-    }
+    bool falls(const Model& well) const { return curves().falls(well); }
 
-    std::optional<Scalar> iprSlopeLimit(const Well& well) const
-    {
-        const auto& table = props_->getTable(well.vfp_table);
-        const Scalar dflo_dbhp = detail::getFlo(table, well.ipr_b[kWater],
-                                                well.ipr_b[kOil], well.ipr_b[kGas]);
-        // Not falling with bhp: no producer IPR to limit against (an IPR
-        // linearised at shut-in can have the wrong sign).
-        if (!(dflo_dbhp < Scalar{0})) {
-            return std::nullopt;
-        }
-        constexpr Scalar margin = Scalar{0.95};
-        return margin / dflo_dbhp;
-    }
+    /// The steepest d(bhp)/d(FLO) \p well's tubing curve may have before it
+    /// is flattened (GroupTreeWellCurves::iprSlopeLimit()). populateFromFlatNetwork()
+    /// sets Well::ipr_slope_limit from this for every Thp well it builds; it
+    /// is public so that a hand-built well (the tests) can be given the same
+    /// limit the real path would compute.
+    std::optional<Scalar> iprSlopeLimit(const Model& well) const { return curves().iprSlopeLimit(well); }
 
     /// After a converged solve, the name of the Thp well whose converged
     /// operating point most needs correcting -- see Well::ipr_slope_limit for
@@ -1982,23 +1675,12 @@ public:
     }
 
     /// This well's own tubing curve at (thp, q), flattened against its own
-    /// IPR where Well::ipr_slope_limit says to -- see that field. Without a
-    /// limit set this is exactly tableBhp(), reported as Unflattened.
+    /// IPR where Model::ipr_slope_limit says to
+    /// (GroupTreeWellCurves::slopeLimitedBhp()).
     detail::SlopeLimitedEvaluation<Scalar>
-    slopeLimitedBhp(const Well& well, const Scalar thp, const std::array<Scalar, NP>& q) const
+    slopeLimitedBhp(const Model& well, const Scalar thp, const std::array<Scalar, NP>& q) const
     {
-        // props_->bhp*() want water, oil, gas (aqua, liquid, vapour) and
-        // negative-for-production; q here is oil, water, gas and positive --
-        // the same two conversions tableBhp() makes, at the same one place.
-        if (!well.ipr_slope_limit.has_value()) {
-            detail::SlopeLimitedEvaluation<Scalar> plain;
-            plain.evaluation.value = tableBhp(well.vfp_table, thp, q, well.alq, wellFractions(well, q));
-            return plain;
-        }
-        const auto f = wellFractions(well, q);
-        return props_->bhp_with_slope_limit(well.vfp_table, -q[kWater], -q[kOil], -q[kGas],
-                                            thp, well.alq, f.wfr, f.gfr, f.fixed, f.blend,
-                                            *well.ipr_slope_limit, flattening_);
+        return curves().slopeLimitedBhp(well, thp, q);
     }
 
     /// The Jacobian of residual(), from the table derivatives. Every well rate
@@ -2465,54 +2147,16 @@ private:
         return q;
     }
 
-    /// A tubing-table lookup with its derivatives: the value and d/dthp from
-    /// bhp_with_slope_limit() (the partials of the very line the value comes
-    /// from), d/dq by automatic differentiation of the same lookup in the three
-    /// phase rates, which also carries how the water and gas fractions move
-    /// with them. With no limit the lookup is the plain table (the limit can
-    /// never trigger), but with the unclipped FLO derivative -- the templated
-    /// bhp() clips it at zero, which would describe a different function than
-    /// the value on a downward-sloping part of the table.
-    /// Explicit WFR/GFR handed to the VFP lookup, and whether they apply
-    /// everywhere (fixed) or only below the table's first FLO value -- there
-    /// at once, or blended into the flow's own (detail::getLookupFractions()).
-    struct LookupFractions
-    {
-        Scalar wfr = 0;
-        Scalar gfr = 0;
-        bool fixed = false;
-        bool blend = false;
-    };
-
-    struct TableDerivatives
-    {
-        Scalar value = 0;
-        Scalar dthp = 0;
-        std::array<Scalar, NP> dq{};   // d/d(own positive rate), oil, water, gas
-    };
+    /// A tubing-table lookup with its derivatives
+    /// (GroupTreeWellCurves::tableLookup()).
+    using LookupFractions = typename GroupTreeWellCurves<Scalar>::LookupFractions;
+    using TableDerivatives = typename GroupTreeWellCurves<Scalar>::TableDerivatives;
     TableDerivatives tableLookup(const int table, const Scalar thp,
                                  const std::array<Scalar, NP>& q, const Scalar alq,
                                  const std::optional<Scalar> max_slope,
                                  const LookupFractions& f) const
     {
-        const Scalar limit = max_slope.value_or(std::numeric_limits<Scalar>::lowest());
-        // props_->bhp*() want water, oil, gas and negative-for-production.
-        const auto plain = props_->bhp_with_slope_limit(table, -q[kWater], -q[kOil], -q[kGas],
-                                                        thp, alq, f.wfr, f.gfr, f.fixed, f.blend,
-                                                        limit, flattening_);
-        using Eval = DenseAd::Evaluation<Scalar, NP>;
-        const Eval aqua = Eval::createVariable(-q[kWater], kWater);
-        const Eval liquid = Eval::createVariable(-q[kOil], kOil);
-        const Eval vapour = Eval::createVariable(-q[kGas], kGas);
-        const Eval ad = props_->bhp_with_slope_limit(table, aqua, liquid, vapour, thp, alq,
-                                                     f.wfr, f.gfr, f.fixed, f.blend, limit, flattening_);
-        TableDerivatives out;
-        out.value = plain.evaluation.value;
-        out.dthp = plain.evaluation.dthp;
-        for (int p = 0; p < NP; ++p) {
-            out.dq[p] = -ad.derivative(p);   // d/dq = -d/d(-q)
-        }
-        return out;
+        return curves().tableLookup(table, thp, q, alq, max_slope, f);
     }
 
     /// Precompute the constant derivatives jacobian() needs (called by
@@ -2607,25 +2251,14 @@ private:
     Scalar tableBhp(const int table, const Scalar thp, const std::array<Scalar, NP>& q, const Scalar alq,
                     const LookupFractions& f) const
     {
-        // props_->bhp*() want water, oil, gas (aqua, liquid, vapour); q here is
-        // oil, water, gas (ProdGroupTreeBalancer's order) -- reordered right here,
-        // the one place the two conventions meet. Without a slope limit the
-        // slope-limited lookup is bhp() bit for bit, and it can blend.
-        return props_->bhp_with_slope_limit(table, -q[kWater], -q[kOil], -q[kGas], thp, alq, f.wfr, f.gfr,
-                                            f.fixed, f.blend, std::numeric_limits<Scalar>::lowest())
-            .evaluation.value;
+        return curves().tableBhp(table, thp, q, alq, f);
     }
 
-    /// What a well's tubing lookup is evaluated with: the fractions of its
-    /// fixed phase proportions (Well::fractions) at every FLO -- the same as
-    /// its rates' own wherever they are defined; without fixed proportions,
-    /// the iterate's own, and its explicit ones below the first FLO value.
-    LookupFractions wellFractions(const Well& well, const std::array<Scalar, NP>& /*q*/) const
+    /// What a well's tubing lookup is evaluated with
+    /// (GroupTreeWellCurves::wellFractions()).
+    LookupFractions wellFractions(const Model& well, const std::array<Scalar, NP>& /*q*/) const
     {
-        if (!well.fractions.has_value()) {
-            return {well.explicit_fractions[0], well.explicit_fractions[1], false};
-        }
-        return {(*well.fractions)[0], (*well.fractions)[1], true};
+        return GroupTreeWellCurves<Scalar>::wellFractions(well);
     }
 
     /// What node \p i's table is evaluated with: the fractions of its own
@@ -2638,88 +2271,28 @@ private:
                              : LookupFractions{0, 0, false, node_fraction_blend_};
     }
 
-    /// The phase-rate weights a given target mode measures, in this class's
-    /// [oil, water, gas] order -- mirrors ProdGroupTreeBalancer.cpp's
-    /// projectOnMode()/modeWeights(), duplicated rather than shared since it
-    /// is a two-line function and the two files intentionally don't depend on
-    /// each other beyond ProdGroupTreeBalancer's own public header.
+    /// The phase-rate weights a given target mode measures, and a rate
+    /// measured with them (GroupTreeWellModel).
     static std::array<Scalar, NP> phaseWeights(const ::Opm::Well::ProducerCMode mode,
                                                const std::array<Scalar, NP>& resv_coeff)
     {
-        switch (mode) {
-        case ::Opm::Well::ProducerCMode::ORAT: return {1, 0, 0};
-        case ::Opm::Well::ProducerCMode::WRAT: return {0, 1, 0};
-        case ::Opm::Well::ProducerCMode::GRAT: return {0, 0, 1};
-        case ::Opm::Well::ProducerCMode::LRAT: return {1, 1, 0};
-        case ::Opm::Well::ProducerCMode::RESV: return resv_coeff;
-        default: return {0, 0, 0};
-        }
+        return Model::phaseWeights(mode, resv_coeff);
     }
     static Scalar projectOnMode(const std::array<Scalar, NP>& q, const std::array<Scalar, NP>& weights)
     {
-        return weights[kOil] * q[kOil] + weights[kWater] * q[kWater] + weights[kGas] * q[kGas];
+        return Model::projectOnMode(q, weights);
     }
 
-    /// Invert q_p = ipr_a[p] + ipr_b[p]*bhp, projected onto `weights`, for the
-    /// bhp that gives target on that projection -- closed form since the
-    /// projection of an affine function is affine. Used for every one of the
-    /// five modes phaseWeights() can return, not just a single phase.
-    static Scalar bhpFromTarget(const Well& well, const std::array<Scalar, NP>& weights, const Scalar target)
+    static Scalar bhpFromTarget(const Model& well, const std::array<Scalar, NP>& weights, const Scalar target)
     {
-        const Scalar a = projectOnMode(well.ipr_a, weights);
-        const Scalar b = projectOnMode(well.ipr_b, weights);
-        return (b != Scalar{0}) ? (target - a) / b : Scalar{0};
+        return well.bhpFromTarget(weights, target);
     }
 
-    /// The bound of \p well's own limits on its bhp (branch O,
-    /// setWellSwitching()) and the limit that attains it: the highest of the
-    /// bhps at which its IPR meets a rate limit, measured in that limit's
-    /// mode, and its BHP limit (mode BHP). Every mode's rate is affine in the
-    /// bhp; a limit in a mode whose rate does not fall with the bhp gives no
-    /// bound. nullopt: no own limits known, or none gives a bound.
-    static std::optional<OwnBound> ownBound(const Well& well)
-    {
-        if (!well.own_limits.has_value()) {
-            return std::nullopt;
-        }
-        const auto& limits = *well.own_limits;
-        std::optional<OwnBound> out;
-        const auto take = [&out](const Scalar bhp, const ::Opm::Well::ProducerCMode mode) {
-            if (!out.has_value() || bhp > out->bhp) {
-                out = OwnBound{bhp, mode};
-            }
-        };
-        for (const auto& [mode, limit] : limits.rates) {
-            const auto weights = phaseWeights(mode, limits.resv_coeff);
-            const Scalar b = projectOnMode(well.ipr_b, weights);
-            if (b < Scalar{0}) {
-                take((limit - projectOnMode(well.ipr_a, weights)) / b, mode);
-            }
-        }
-        if (limits.bhp.has_value()) {
-            take(*limits.bhp, ::Opm::Well::ProducerCMode::BHP);
-        }
-        return out;
-    }
+    static std::optional<OwnBound> ownBound(const Model& well) { return well.ownBound(); }
 
-    /// The bhp at which every phase's IPR rate is exactly zero -- see
-    /// Well::bhp_shutin's own doc comment. Picks the phase with the largest
-    /// |ipr_b| to invert, for robustness against a phase that happens to
-    /// carry a near-zero (but not exactly zero) coefficient; the constant-
-    /// fraction IPR assumption this whole design already relies on (see
-    /// groups_and_network_clean.md) means every active phase agrees on this
-    /// bhp anyway, so which one is used is only a numerical-conditioning
-    /// choice, not a modeling one.
-    static Scalar shutInBhp(const Well& well)
-    {
-        int best = 0;
-        for (int p = 1; p < NP; ++p) {
-            if (std::abs(well.ipr_b[p]) > std::abs(well.ipr_b[best])) {
-                best = p;
-            }
-        }
-        return (well.ipr_b[best] != Scalar{0}) ? -well.ipr_a[best] / well.ipr_b[best] : Scalar{0};
-    }
+    static Scalar shutInBhp(const Model& well) { return well.shutInBhp(); }
+
+    GroupTreeWellCurves<Scalar> curves() const { return {*props_, flattening_}; }
 
     const VFPProdProperties<Scalar>* props_;
     std::vector<Node> nodes_{Node{}};   // index 0: the terminal (parent == -1)
