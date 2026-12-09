@@ -1664,26 +1664,29 @@ namespace Opm {
         // which come from the network solve and the local well solves).
         bool group_tree_cliff_diagnosis_ran = false;
         bool balancer_changed = false;
+        // The balance at frozen node pressures, after the well solves below.
+        bool balance_at_frozen_pressures = false;
         if (balancer_commits && group_tree_network) {
             group_tree_cliff_diagnosis_ran = true;
             // The settling solves the network, which belongs only where the
             // network is balanced (NETBALAN: the first iteration, or within
             // NUPCOL). Elsewhere the node pressures stay frozen as the wells'
-            // THP limits: with no network to settle against, settleGroupTree_()
-            // is a single balance against those limits, as with standard
-            // group control.
+            // THP limits, and the tree is balanced against them once the wells
+            // have been solved (below), as without a network.
             const bool network_balanced = this->network_.shouldBalance(reportStepIdx)
                 || mandatory_network_balance;
-            const auto final_tree = settleGroupTree_(reportStepIdx,
-                                                     network_balanced
-                                                         ? active_networks
-                                                         : std::vector<details::NetworkDescriptor>{},
-                                                     /*offer_reopen_candidates=*/false,
-                                                     local_deferredLogger);
-            balancer_changed = commitBalancedTree_(final_tree, /*commitRates=*/false,
-                                                   local_deferredLogger);
-            this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
-
+            if (network_balanced) {
+                const auto final_tree = settleGroupTree_(reportStepIdx,
+                                                         active_networks,
+                                                         /*offer_reopen_candidates=*/false,
+                                                         local_deferredLogger);
+                balancer_changed = commitBalancedTree_(final_tree, /*commitRates=*/false,
+                                                       local_deferredLogger);
+                this->updateAndCommunicateGroupData(reportStepIdx,
+                                                    /*update_wellgrouptarget*/ true);
+            } else {
+                balance_at_frozen_pressures = true;
+            }
         }
 
         const auto [more_inner_network_update, network_imbalance] =
@@ -1742,6 +1745,21 @@ namespace Opm {
         // Compared against the last commit, which for the no-network case is
         // the previous outer iteration's (it happens below, after the solves).
         const bool local_solves_disagree = balancer_commits && localSolvesDisagreeWithBalancer_();
+
+        // Group-tree solver, network not balanced in this iteration: the wells
+        // have just been solved at the frozen node pressures, their THP limits.
+        // With their IPRs from those solves, the tree is balanced against
+        // these limits with the network solve's model of the wells
+        // (consistent_well_model.md, S5a), and committed; its targets go into
+        // the global update.
+        if (balance_at_frozen_pressures) {
+            this->network_.refreshWellNetworkData(dt, details::DomainScope::Production);
+            const auto balanced = this->balanceGroupTreeAtThpLimits_(
+                reportStepIdx, /*model_limits=*/true, local_deferredLogger);
+            balancer_changed = commitBalancedTree_(balanced.tree, /*commitRates=*/false,
+                                                   local_deferredLogger);
+            this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
+        }
 
         // Group-tree balancer, every other combination: re-categorize
         // Individual/Group control and redistribute group targets once well
