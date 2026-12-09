@@ -695,11 +695,11 @@ template<class Scalar> class WellContributions;
             /// One A round of the group-tree workflow, in the outer loop's place
             /// of updateWellControlsAndNetworkIteration(): on the first round
             /// the A1 well solves, then the IPR refresh, B (settleGroupTree_()),
-            /// B4 (commit the tree, production node pressures as THP limits) and
-            /// A3 (well solves at the committed constraints). The injection
-            /// network is left to updateWellControlsAndNetwork(), after the
-            /// rounds end. Returns the same triple as
-            /// updateWellControlsAndNetworkIteration().
+            /// B4 (production node pressures as THP limits, the tree balanced at
+            /// them committed) and A3 (well solves at the committed
+            /// constraints). The injection network is left to
+            /// updateWellControlsAndNetwork(), after the rounds end. Returns the
+            /// same triple as updateWellControlsAndNetworkIteration().
             std::tuple<bool, bool, Scalar> updateGroupTreeNetworkIteration_(const bool first_round,
                                                                             const bool relax_network_tolerance,
                                                                             const double dt,
@@ -717,6 +717,16 @@ template<class Scalar> class WellContributions;
                              const std::vector<details::NetworkDescriptor>& active_networks,
                              const bool offer_reopen_candidates,
                              DeferredLogger& deferred_logger);
+
+            /// One balance of the group tree at the wells' current THP limits,
+            /// handed to the network (setBalancedGroupTree()). With
+            /// \p model_limits the network wells' limits and rates come from the
+            /// network solve's model of them (prepareWellsForBalancing_()'s
+            /// modelRates).
+            ProdGroupTreeBalancer::BalancedTree<Scalar>
+            balanceGroupTreeAtThpLimits_(const int reportStepIdx,
+                                         const bool model_limits,
+                                         DeferredLogger& deferred_logger);
 
             /// Remember the implicit IPR of every local balancer-owned producer,
             /// as the network solve is about to use it.

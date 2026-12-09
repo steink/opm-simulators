@@ -2019,20 +2019,47 @@ namespace Opm {
         // B4: commit the categorization and targets, and hand the production
         // node pressures to the wells as THP limits (group-tree nodes
         // undamped; a tree the solve gave up on keeps the fixed-point update,
-        // which then needs further rounds). The group-controlled wells then
-        // take the network's allocation from the same solve in place of the
-        // balancer's targets, which were computed at the previous node
-        // pressures, and the THP wells the solve put on their group share
-        // become group-controlled at it: A3 then lands where the network put
-        // them.
-        const bool balancer_changed = commitBalancedTree_(tree, /*commitRates=*/false, deferred_logger);
+        // which then needs further rounds). The balancer's targets were
+        // computed at the previous node pressures; they are replaced by the
+        // balancer's at the solved ones (below), or else by the network's
+        // allocation from the same solve, with the THP wells the solve put on
+        // their group share group-controlled at it: A3 then lands where the
+        // network put them.
+        bool balancer_changed = commitBalancedTree_(tree, /*commitRates=*/false, deferred_logger);
         this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
         const Scalar network_imbalance = grid().comm().max(
             this->network_.updatePressures(reportStepIdx,
                                            param_.network_pressure_update_damping_factor_,
                                            param_.network_max_pressure_update_in_bars_ * unit::barsa,
                                            details::DomainScope::Production));
-        this->network_.commitGroupTreeAllocations(reportStepIdx, deferred_logger);
+        // Where every production root was placed by a converged group-tree
+        // solve, the balancer runs again at its node pressures, now the wells'
+        // THP limits, with the same model of the wells and the same IPRs
+        // (consistent_well_model.md, S3): its categorization and targets are
+        // the solve's, exact where the solve meets them only within its
+        // tolerance, and they are what the wells take. Otherwise, or if that
+        // balance fails, the wells take the network's allocations where it
+        // has them.
+        bool rebalanced_at_solution = false;
+        if (this->network_.lastGroupTreeUpdate().all_converged) {
+            const auto rebalanced = this->balanceGroupTreeAtThpLimits_(
+                reportStepIdx, /*model_limits=*/true, deferred_logger);
+            if (rebalanced.success && rebalanced.valid) {
+                const bool changed_at_solution
+                    = commitBalancedTree_(rebalanced.tree, /*commitRates=*/false, deferred_logger);
+                balancer_changed = balancer_changed || changed_at_solution;
+                this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
+                rebalanced_at_solution = true;
+            } else if (this->terminal_output_) {
+                deferred_logger.debug(
+                    fmt::format("GroupTreeWorkflow: report step {}: the balance at the solved "
+                                "node pressures failed; the network's allocations are committed",
+                                reportStepIdx));
+            }
+        }
+        if (!rebalanced_at_solution) {
+            this->network_.commitGroupTreeAllocations(reportStepIdx, deferred_logger);
+        }
         this->recordCommittedControls_();
 
         // A3: solve the wells at the committed constraints.
@@ -2296,19 +2323,8 @@ namespace Opm {
                                               { return n.domain == details::NetworkDomain::Production; });
         ProdGroupTreeBalancer::Tree<Scalar> final_tree;
         do {
-            ProdGroupTreeBalancer::WellRateMap<Scalar> model_rates;
-            const auto balancerLimits = prepareWellsForBalancing_(deferred_logger,
-                                                                  model_limits ? &model_rates : nullptr);
-            this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ false);
-            auto balanced = ProdGroupTreeBalancer::balanceGroupTree(
-                *this,
-                this->summaryState(),
-                reportStepIdx,
-                param_.group_tree_balancer_tolerance_,
-                balancerLimits,
-                deferred_logger,
-                model_limits ? &model_rates : nullptr);
-            this->network().setBalancedGroupTree(balanced.tree);
+            auto balanced
+                = this->balanceGroupTreeAtThpLimits_(reportStepIdx, model_limits, deferred_logger);
 
             open_set_changed = false;
             for (const auto& network : active_networks) {
@@ -2335,6 +2351,29 @@ namespace Opm {
                            kMaxCliffDiagnosisIters, reportStepIdx));
         }
         return final_tree;
+    }
+
+    template<typename TypeTag>
+    ProdGroupTreeBalancer::BalancedTree<typename BlackoilWellModel<TypeTag>::Scalar>
+    BlackoilWellModel<TypeTag>::
+    balanceGroupTreeAtThpLimits_(const int reportStepIdx,
+                                 const bool model_limits,
+                                 DeferredLogger& deferred_logger)
+    {
+        ProdGroupTreeBalancer::WellRateMap<Scalar> model_rates;
+        auto* const rates = model_limits ? &model_rates : nullptr;
+        const auto limits = prepareWellsForBalancing_(deferred_logger, rates);
+        this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ false);
+        auto balanced = ProdGroupTreeBalancer::balanceGroupTree(
+            *this,
+            this->summaryState(),
+            reportStepIdx,
+            param_.group_tree_balancer_tolerance_,
+            limits,
+            deferred_logger,
+            rates);
+        this->network().setBalancedGroupTree(balanced.tree);
+        return balanced;
     }
 
     template<typename TypeTag>
