@@ -608,6 +608,34 @@ public:
         return out;
     }
 
+    /// The bound on \p well's bhp with its THP at \p p and no group share:
+    /// max(b_T(p), b_O), the higher of its THP bound (thpBound()) and the
+    /// bound of its own limits (Model::ownBound()), as GroupTreeSystem's row
+    /// for a well on those two branches has it (setContinuousRows()). The
+    /// limit that attains it (THP, or the own bound's mode; THP on a tie),
+    /// the rates there (production positive) and whether the THP bound is
+    /// capped (the well cannot lift at \p p). Uses well.bhp_shutin,
+    /// well.ipr_slope_limit and well.own_limits.
+    struct Bound
+    {
+        Scalar bhp = 0;
+        std::array<Scalar, NP> q{};
+        ::Opm::Well::ProducerCMode mode = ::Opm::Well::ProducerCMode::THP;
+        bool capped = false;
+    };
+    Bound bound(const Model& well, const Scalar p) const
+    {
+        const auto t = thpBound(well, p);
+        Bound out{t.bhp, t.q, ::Opm::Well::ProducerCMode::THP, t.capped};
+        if (const auto own = well.ownBound(); own.has_value() && own->bhp > t.bhp) {
+            out.bhp = own->bhp;
+            out.q = well.ratesAt(own->bhp);
+            for (auto& v : out.q) { v = std::max(v, Scalar{0}); }
+            out.mode = own->mode;
+        }
+        return out;
+    }
+
 private:
     const VFPProdProperties<Scalar>* props_;
     detail::Flattening flattening_;

@@ -1857,6 +1857,38 @@ namespace Opm {
     }
 
     template<typename TypeTag>
+    ProdGroupTreeBalancer::WellRateMap<typename BlackoilWellModel<TypeTag>::Scalar>
+    BlackoilWellModel<TypeTag>::
+    gatherWellRates_(const ProdGroupTreeBalancer::WellRateMap<Scalar>& localRates,
+                     const std::vector<std::string>& allWellNames) const
+    {
+        std::unordered_map<std::string, int> globalIndex;
+        globalIndex.reserve(allWellNames.size());
+        for (std::size_t i = 0; i < allWellNames.size(); ++i) {
+            globalIndex.emplace(allWellNames[i], static_cast<int>(i));
+        }
+        // [set, oil, water, gas] per well.
+        constexpr int stride = 4;
+        std::vector<Scalar> buf(allWellNames.size() * stride, Scalar(0));
+        for (const auto& [name, rates] : localRates) {
+            if (const auto it = globalIndex.find(name); it != globalIndex.end()) {
+                buf[it->second * stride] = Scalar(1);
+                for (int c = 0; c < 3; ++c) {
+                    buf[it->second * stride + 1 + c] = rates[c];
+                }
+            }
+        }
+        simulator_.vanguard().grid().comm().sum(buf.data(), static_cast<int>(buf.size()));
+        ProdGroupTreeBalancer::WellRateMap<Scalar> result;
+        for (std::size_t gi = 0; gi < allWellNames.size(); ++gi) {
+            if (buf[gi * stride] > Scalar(0)) {
+                result[allWellNames[gi]] = {buf[gi * stride + 1], buf[gi * stride + 2], buf[gi * stride + 3]};
+            }
+        }
+        return result;
+    }
+
+    template<typename TypeTag>
     bool
     BlackoilWellModel<TypeTag>::
     useGroupTreeWorkflow_(const bool mandatory_network_balance) const
@@ -2257,9 +2289,16 @@ namespace Opm {
         constexpr int kMaxCliffDiagnosisIters = 10;
         bool open_set_changed = false;
         int diagnosis_iters = 0;
+        // With a production network to solve, the balancer sees the wells as
+        // the network solve does (prepareWellsForBalancing_()'s modelRates).
+        const bool model_limits = std::any_of(active_networks.begin(), active_networks.end(),
+                                              [](const auto& n)
+                                              { return n.domain == details::NetworkDomain::Production; });
         ProdGroupTreeBalancer::Tree<Scalar> final_tree;
         do {
-            const auto balancerLimits = prepareWellsForBalancing_(deferred_logger);
+            ProdGroupTreeBalancer::WellRateMap<Scalar> model_rates;
+            const auto balancerLimits = prepareWellsForBalancing_(deferred_logger,
+                                                                  model_limits ? &model_rates : nullptr);
             this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ false);
             auto balanced = ProdGroupTreeBalancer::balanceGroupTree(
                 *this,
@@ -2267,7 +2306,8 @@ namespace Opm {
                 reportStepIdx,
                 param_.group_tree_balancer_tolerance_,
                 balancerLimits,
-                deferred_logger);
+                deferred_logger,
+                model_limits ? &model_rates : nullptr);
             this->network().setBalancedGroupTree(balanced.tree);
 
             open_set_changed = false;
@@ -2349,7 +2389,8 @@ namespace Opm {
     template<typename TypeTag>
     std::unordered_map<std::string, std::pair<int, typename BlackoilWellModel<TypeTag>::Scalar>>
     BlackoilWellModel<TypeTag>::
-    prepareWellsForBalancing_(DeferredLogger& deferred_logger)
+    prepareWellsForBalancing_(DeferredLogger& deferred_logger,
+                              ProdGroupTreeBalancer::WellRateMap<Scalar>* modelRates)
     {
         OPM_TIMEFUNCTION();
         const int reportStep = this->reportStepIndex();
@@ -2358,6 +2399,13 @@ namespace Opm {
 
         std::unordered_map<std::string, std::pair<int, Scalar>> localLimits;
         localLimits.reserve(well_container_.size());
+
+        // The network solve's model of every predicting producer, the same on
+        // every rank (a collective).
+        const auto modelData = (modelRates != nullptr)
+            ? this->network_.groupTreeWellData(reportStep)
+            : std::unordered_map<std::string, NetworkSolve::GroupTreeWellData<Scalar>>{};
+        ProdGroupTreeBalancer::WellRateMap<Scalar> localRates;
 
         for (auto& well : well_container_) {
             const auto widx = well->indexOfWell();
@@ -2368,6 +2416,27 @@ namespace Opm {
             // include it using potentials as a proxy, but for now, we leave it out of the balancing.
             const auto sumRates = std::accumulate(ws.surface_rates.begin(), ws.surface_rates.end(), Scalar(0));
             if (sumRates == Scalar(0)) continue;
+
+            // With the group-tree network solve: a producer with a THP limit
+            // from the network takes its limit from the solve's model of it,
+            // at that limit, whatever its control mode -- zero where it cannot
+            // lift there: it stays in the tree, and the network solve and its
+            // own solve settle it.
+            if (modelRates != nullptr) {
+                const auto thp = well->getDynamicThpLimit();
+                const auto data = modelData.find(well->name());
+                if (thp.has_value() && data != modelData.end()) {
+                    const auto limit = this->network_.groupTreeBalancerLimit(well->name(), data->second,
+                                                                             *thp, reportStep);
+                    if (limit.has_value()) {
+                        localLimits[well->name()] = {static_cast<int>(limit->mode), limit->value};
+                        if (well->parallelWellInfo().isOwner()) {
+                            localRates[well->name()] = limit->rates;
+                        }
+                        continue;
+                    }
+                }
+            }
 
             // After a local Newton solve, production_cmode reflects the tightest
             // binding constraint the solver converged to.  For individually-controlled
@@ -2449,7 +2518,11 @@ namespace Opm {
             localLimits[well->name()] = {static_cast<int>(result->first), result->second};
         }
 
-        return gatherWellLimits_(localLimits, allWellNames);
+        auto limits = gatherWellLimits_(localLimits, allWellNames);
+        if (modelRates != nullptr) {
+            *modelRates = gatherWellRates_(localRates, allWellNames);
+        }
+        return limits;
     }
 
     template<typename TypeTag>

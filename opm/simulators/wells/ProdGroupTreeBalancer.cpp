@@ -326,15 +326,11 @@ void populateWellNode(ProdGroupTreeNode<Scalar>& node,
 
     if (cachedMode == Well::ProducerCMode::CMODE_UNDEFINED) return;
 
-    if (cachedMode == Well::ProducerCMode::THP && limitValue <= Scalar(0)) {
-        // No stable operating point at THP limit: well cannot produce.
-        assert(false);
-        node.rates = {};
-        node.initialRates = {};
-        return;
-    }
-
-    node.Limits[cachedMode] = limitValue;
+    // A zero limit (the group-tree network solve's model of the well cannot
+    // lift it at its THP limit) is kept as a limit: the well is at it, at
+    // zero rate, and its rates keep their fractions for its guide rate and
+    // RESV coefficients.
+    node.Limits[cachedMode] = std::max(limitValue, Scalar(0));
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,7 +1304,10 @@ tightenModeAndTarget(const ProdGroupTreeNode<Scalar>& node,
     Scalar maxViolation = Scalar(0);
     Well::ProducerCMode violatingMode = mode;
     for (const auto& [limitMode, limit] : node.Limits) {
-        const Scalar violation = -projectOnMode(scaledRates, limitMode, node.resvCoeff) / limit;
+        const Scalar rate = -projectOnMode(scaledRates, limitMode, node.resvCoeff);
+        // A zero limit is violated by any positive rate in its mode.
+        const Scalar violation = (limit > Scalar(0)) ? rate / limit
+            : (rate > Scalar(0) ? std::numeric_limits<Scalar>::infinity() : Scalar(0));
         if (violation > maxViolation) {
             maxViolation = violation;
             violatingMode = limitMode;

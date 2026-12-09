@@ -921,9 +921,25 @@ template<class Scalar> class WellContributions;
             ///   wells are simply left out of the returned map.
             /// @param deferred_logger For IPR-update failures, logged and skipped rather
             ///   than thrown (every rank must still reach gatherWellLimits_()'s comm.sum()).
+            /// @param modelRates With a production network solved by the group-tree
+            ///   solver (consistent_well_model.md, S2): the open producers with a THP
+            ///   limit from the network take their limit from the network solve's model
+            ///   of them instead (BlackoilWellModelNetworkGeneric::groupTreeBalancerLimit(),
+            ///   at their current THP limit, the committed node pressure; zero where
+            ///   they cannot lift there), and their rates in the tree from it, returned
+            ///   here, the same on every rank. The caller passes them on as the
+            ///   balancer's rateOverride. The IPRs must be fresh
+            ///   (refreshWellNetworkData()).
             /// @return The globally-consistent limits map (see gatherWellLimits_()).
             std::unordered_map<std::string, std::pair<int, Scalar>>
-            prepareWellsForBalancing_(DeferredLogger& deferred_logger);
+            prepareWellsForBalancing_(DeferredLogger& deferred_logger,
+                                      ProdGroupTreeBalancer::WellRateMap<Scalar>* modelRates = nullptr);
+
+            /// @brief gatherWellLimits_() for the wells' rates in the balancer's tree:
+            ///   each rank contributes the wells it owns.
+            ProdGroupTreeBalancer::WellRateMap<Scalar>
+            gatherWellRates_(const ProdGroupTreeBalancer::WellRateMap<Scalar>& localRates,
+                             const std::vector<std::string>& allWellNames) const;
 
             /// @brief The balancer's candidates at the start of a timestep
             ///   (WellInterface::estimateStrictestProductionLimitFromPotentials()):

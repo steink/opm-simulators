@@ -962,13 +962,10 @@ groupTreeSwitchingData(const NetworkSolve::GroupTreeSystem<Scalar>& system,
                        const int reportStepIdx,
                        const ProdGroupTreeBalancer::Tree<Scalar>& balancedTree) const
 {
-    using Sys = NetworkSolve::GroupTreeSystem<Scalar>;
     using CMode = Well::ProducerCMode;
     const auto& schedule = well_model_.schedule();
-    const auto& summary_state = well_model_.summaryState();
 
-    // The wells' own limits from the schedule (not their THP limit, which in
-    // the network is the node pressure); RESV with the balancer's coefficients.
+    // The wells' own limits; RESV with the balancer's coefficients.
     GroupTreeSwitchingData data;
     auto& limits = data.limits;
     for (const auto& w : system.wells()) {
@@ -979,25 +976,11 @@ groupTreeSwitchingData(const NetworkSolve::GroupTreeSystem<Scalar>& system,
         if (!well.isProducer()) {
             continue;
         }
-        const auto controls = well.productionControls(summary_state);
-        typename Sys::IndividualLimits lim;
-        const auto add = [&controls, &lim](const CMode mode, const double value) {
-            if (controls.hasControl(mode) && value > 0.0) {
-                lim.rates.emplace_back(mode, static_cast<Scalar>(value));
-            }
-        };
-        add(CMode::ORAT, controls.oil_rate);
-        add(CMode::WRAT, controls.water_rate);
-        add(CMode::GRAT, controls.gas_rate);
-        add(CMode::LRAT, controls.liquid_rate);
+        std::optional<std::array<Scalar, 3>> resv_coeff;
         if (const auto t = balancedTree.find(w.name); t != balancedTree.end()) {
-            lim.resv_coeff = t->second.resvCoeff;
-            add(CMode::RESV, controls.resv_rate);
+            resv_coeff = t->second.resvCoeff;
         }
-        if (controls.hasControl(CMode::BHP)) {
-            lim.bhp = static_cast<Scalar>(controls.bhp_limit);
-        }
-        limits.emplace(w.name, std::move(lim));
+        limits.emplace(w.name, groupTreeOwnLimits(well, resv_coeff));
     }
 
     // A well's guide rate in an Active group's mode where it is available for
@@ -1028,6 +1011,98 @@ groupTreeSwitchingData(const NetworkSolve::GroupTreeSystem<Scalar>& system,
     };
 
     return data;
+}
+
+template<typename Scalar, typename IndexTraits>
+typename NetworkSolve::GroupTreeSystem<Scalar>::IndividualLimits
+BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::
+groupTreeOwnLimits(const Well& well, const std::optional<std::array<Scalar, 3>>& resv_coeff) const
+{
+    using CMode = Well::ProducerCMode;
+    const auto controls = well.productionControls(well_model_.summaryState());
+    typename NetworkSolve::GroupTreeSystem<Scalar>::IndividualLimits lim;
+    const auto add = [&controls, &lim](const CMode mode, const double value) {
+        if (controls.hasControl(mode) && value > 0.0) {
+            lim.rates.emplace_back(mode, static_cast<Scalar>(value));
+        }
+    };
+    add(CMode::ORAT, controls.oil_rate);
+    add(CMode::WRAT, controls.water_rate);
+    add(CMode::GRAT, controls.gas_rate);
+    add(CMode::LRAT, controls.liquid_rate);
+    if (resv_coeff.has_value()) {
+        lim.resv_coeff = *resv_coeff;
+        add(CMode::RESV, controls.resv_rate);
+    }
+    if (controls.hasControl(CMode::BHP)) {
+        lim.bhp = static_cast<Scalar>(controls.bhp_limit);
+    }
+    return lim;
+}
+
+template<typename Scalar, typename IndexTraits>
+std::optional<typename BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::GroupTreeBalancerLimit>
+BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::
+groupTreeBalancerLimit(const std::string& name,
+                       const GroupTreeWellData& wd,
+                       const Scalar thp,
+                       const int reportStepIdx) const
+{
+    using Curves = NetworkSolve::GroupTreeWellCurves<Scalar>;
+    using Model = typename Curves::Model;
+    using CMode = Well::ProducerCMode;
+    if (wd.vfp_table <= 0 || wd.vfp_table == NetworkSolve::NoTable || !wd.has_ipr
+        || !wd.phase_share.has_value()) {
+        return std::nullopt;
+    }
+    // The model as the solve has it for a well with a THP branch
+    // (GroupTreeSystem::finalize()).
+    const Curves curves(*well_model_.getVFPProperties().getProd(),
+                        envelope_flattening_ ? detail::Flattening::Envelope : detail::Flattening::Interval);
+    Model model = curves.model(wd);
+    if (!curves.falls(model)) {
+        return std::nullopt;
+    }
+    model.bhp_shutin = model.shutInBhp();
+    model.ipr_slope_limit = curves.iprSlopeLimit(model);
+
+    // Its rates in the tree: the model's at its current bhp; where they do
+    // not flow (an IPR not taken at that bhp), the shares, which have the
+    // same fractions.
+    GroupTreeBalancerLimit out;
+    out.rates = model.ratesAt(wd.bhp);
+    for (auto& v : out.rates) { v = std::max(v, Scalar{0}); }
+    if (std::all_of(out.rates.begin(), out.rates.end(), [](const Scalar v) { return v == Scalar{0}; })) {
+        out.rates = *wd.phase_share;
+    }
+
+    // Its RESV coefficients as the tree computes them from those rates
+    // (ProdGroupTreeBalancer's populateWellNode()), for a RESV limit.
+    const auto& pu = well_model_.phaseUsage();
+    std::array<int, Model::NP> pos{};
+    pos[Model::kOil] = pu.canonicalToActivePhaseIdx(IndexTraits::oilPhaseIdx);
+    pos[Model::kWater] = pu.canonicalToActivePhaseIdx(IndexTraits::waterPhaseIdx);
+    pos[Model::kGas] = pu.canonicalToActivePhaseIdx(IndexTraits::gasPhaseIdx);
+    std::vector<Scalar> rates(pu.numActivePhases(), Scalar{0});
+    std::vector<Scalar> coeff(pu.numActivePhases(), Scalar{0});
+    for (int ph = 0; ph < Model::NP; ++ph) {
+        rates[pos[ph]] = out.rates[ph];
+    }
+    const auto [fipnum, pvtreg] = well_model_.getGroupFipnumAndPvtreg();
+    well_model_.calcResvCoeff(fipnum, pvtreg, rates, coeff);
+    std::array<Scalar, Model::NP> resv_coeff{};
+    for (int ph = 0; ph < Model::NP; ++ph) {
+        resv_coeff[ph] = coeff[pos[ph]];
+    }
+    model.own_limits = groupTreeOwnLimits(well_model_.schedule().getWell(name, reportStepIdx), resv_coeff);
+
+    const auto bound = curves.bound(model, thp);
+    out.mode = bound.mode;
+    out.capped = bound.capped;
+    out.value = (bound.mode == CMode::THP || bound.mode == CMode::BHP)
+        ? bound.q[Model::kOil] + bound.q[Model::kWater] + bound.q[Model::kGas]
+        : Model::projectOnMode(bound.q, Model::phaseWeights(bound.mode, resv_coeff));
+    return out;
 }
 
 template<typename Scalar, typename IndexTraits>
