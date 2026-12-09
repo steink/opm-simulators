@@ -69,6 +69,7 @@
 #include <utility>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 
 namespace Opm {
     template<typename TypeTag>
@@ -2020,42 +2021,87 @@ namespace Opm {
         // node pressures to the wells as THP limits (group-tree nodes
         // undamped; a tree the solve gave up on keeps the fixed-point update,
         // which then needs further rounds). The balancer's targets were
-        // computed at the previous node pressures; they are replaced by the
-        // balancer's at the solved ones (below), or else by the network's
-        // allocation from the same solve, with the THP wells the solve put on
-        // their group share group-controlled at it: A3 then lands where the
-        // network put them.
+        // computed at the previous node pressures. Where every production
+        // root was placed by a converged group-tree solve, the balancer runs
+        // again at its node pressures, now the wells' THP limits, with the
+        // same model of the wells and the same IPRs (consistent_well_model.md,
+        // S3-S4): its targets are the solve's, exact where the solve meets
+        // them only within its tolerance. If its categorization differs from
+        // the one solved for in a way the solve cannot have followed, it is
+        // committed and the network solved again for it, up to kMaxB4Solves
+        // solves: a group's, or with the wells not switching in the solve
+        // (--group-tree-well-switching=false) also a well's. A well that
+        // switches in the solve is already on the control that binds there;
+        // its change only says that the tree solved for was balanced at the
+        // previous node pressures. The last balance is what the wells take.
+        // Otherwise, or if a balance fails, they take the last solve's
+        // allocations, with the THP wells it put on their group share
+        // group-controlled at it: A3 then lands where the network put them.
+        constexpr int kMaxB4Solves = 5;
         bool balancer_changed = commitBalancedTree_(tree, /*commitRates=*/false, deferred_logger);
         this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
-        const Scalar network_imbalance = grid().comm().max(
-            this->network_.updatePressures(reportStepIdx,
-                                           param_.network_pressure_update_damping_factor_,
-                                           param_.network_max_pressure_update_in_bars_ * unit::barsa,
-                                           details::DomainScope::Production));
-        // Where every production root was placed by a converged group-tree
-        // solve, the balancer runs again at its node pressures, now the wells'
-        // THP limits, with the same model of the wells and the same IPRs
-        // (consistent_well_model.md, S3): its categorization and targets are
-        // the solve's, exact where the solve meets them only within its
-        // tolerance, and they are what the wells take. Otherwise, or if that
-        // balance fails, the wells take the network's allocations where it
-        // has them.
+        // The tree the network is solved for.
+        ProdGroupTreeBalancer::Tree<Scalar> solved_tree = tree;
         bool rebalanced_at_solution = false;
-        if (this->network_.lastGroupTreeUpdate().all_converged) {
-            const auto rebalanced = this->balanceGroupTreeAtThpLimits_(
-                reportStepIdx, /*model_limits=*/true, deferred_logger);
-            if (rebalanced.success && rebalanced.valid) {
-                const bool changed_at_solution
-                    = commitBalancedTree_(rebalanced.tree, /*commitRates=*/false, deferred_logger);
-                balancer_changed = balancer_changed || changed_at_solution;
-                this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
-                rebalanced_at_solution = true;
-            } else if (this->terminal_output_) {
-                deferred_logger.debug(
-                    fmt::format("GroupTreeWorkflow: report step {}: the balance at the solved "
-                                "node pressures failed; the network's allocations are committed",
-                                reportStepIdx));
+        // Summed over the solves: a bound on how far the node pressures moved
+        // in this round.
+        Scalar network_imbalance = 0;
+        for (int solve = 1;; ++solve) {
+            rebalanced_at_solution = false;
+            network_imbalance += grid().comm().max(this->network_.updatePressures(
+                reportStepIdx,
+                param_.network_pressure_update_damping_factor_,
+                param_.network_max_pressure_update_in_bars_ * unit::barsa,
+                details::DomainScope::Production));
+            if (!this->network_.lastGroupTreeUpdate().all_converged) {
+                break;
             }
+            auto rebalanced = this->balanceGroupTreeAtThpLimits_(
+                reportStepIdx, /*model_limits=*/true, deferred_logger);
+            if (!rebalanced.success || !rebalanced.valid) {
+                // The network keeps the tree it was solved for.
+                this->network().setBalancedGroupTree(solved_tree);
+                if (this->terminal_output_) {
+                    deferred_logger.debug(fmt::format(
+                        "GroupTreeWorkflow: report step {}: the balance at the solved node "
+                        "pressures failed; the network's allocations are committed",
+                        reportStepIdx));
+                }
+                break;
+            }
+            const bool changed_at_solution
+                = commitBalancedTree_(rebalanced.tree, /*commitRates=*/false, deferred_logger);
+            balancer_changed = balancer_changed || changed_at_solution;
+            this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
+            rebalanced_at_solution = true;
+            const auto changes = ProdGroupTreeBalancer::categorizationChanges(
+                solved_tree, rebalanced.tree, /*wells=*/!param_.group_tree_well_switching_);
+            if (changes.empty()) {
+                if (solve > 1 && this->terminal_output_) {
+                    deferred_logger.debug(
+                        fmt::format("GroupTreeWorkflow: report step {}: the categorization at the "
+                                    "solved node pressures holds after {} network solves",
+                                    reportStepIdx, solve));
+                }
+                break;
+            }
+            if (solve == kMaxB4Solves) {
+                if (this->terminal_output_) {
+                    deferred_logger.debug(
+                        fmt::format("GroupTreeWorkflow: report step {}: the categorization at the "
+                                    "solved node pressures still changes after {} network solves "
+                                    "({}); the last balance is committed",
+                                    reportStepIdx, solve, fmt::join(changes, ", ")));
+                }
+                break;
+            }
+            if (this->terminal_output_) {
+                deferred_logger.debug(
+                    fmt::format("GroupTreeWorkflow: report step {}: the categorization at the "
+                                "solved node pressures changes ({}); solving the network again",
+                                reportStepIdx, fmt::join(changes, ", ")));
+            }
+            solved_tree = std::move(rebalanced.tree);
         }
         if (!rebalanced_at_solution) {
             this->network_.commitGroupTreeAllocations(reportStepIdx, deferred_logger);

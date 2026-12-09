@@ -184,6 +184,16 @@ FlatNetworkInput<Scalar> restrictFlatNetworkInput(const FlatNetworkInput<Scalar>
                                                   const Tree<Scalar>& tree,
                                                   const std::unordered_set<std::string>& inside);
 
+/// The nodes whose categorization differs between two balanced trees: in only
+/// one of them, in another mode category, Individual with another binding
+/// mode, or a Group-category well on the fallback in only one. That is what
+/// the network solve's equations are built from (extractFlatNetworkInput()),
+/// apart from the rates it pins wells at. Without \p wells, group nodes only.
+/// Empty if the categorizations agree.
+template<class Scalar>
+std::vector<std::string>
+categorizationChanges(const Tree<Scalar>& a, const Tree<Scalar>& b, bool wells = true);
+
 /// Top-level entry point: build tree, balance it, validate, and apply.
 /// All internal functions are implementation details not exposed through this interface.
 ///

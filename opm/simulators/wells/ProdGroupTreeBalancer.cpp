@@ -2682,6 +2682,38 @@ FlatNetworkInput<Scalar> restrictFlatNetworkInput(const FlatNetworkInput<Scalar>
     return out;
 }
 
+template<class Scalar>
+std::vector<std::string>
+categorizationChanges(const Tree<Scalar>& a, const Tree<Scalar>& b, const bool wells)
+{
+    const auto differ = [](const ProdGroupTreeNode<Scalar>& x, const ProdGroupTreeNode<Scalar>& y) {
+        if (x.modeCategory != y.modeCategory) {
+            return true;
+        }
+        if (x.modeCategory == ProdNodeModeCategory::Individual) {
+            return x.mode != y.mode;
+        }
+        return x.type == ProdNodeType::Well && x.modeCategory == ProdNodeModeCategory::Group
+            && x.useFallback != y.useFallback;
+    };
+    std::vector<std::string> changes;
+    for (const auto& [name, node] : a) {
+        if (!wells && node.type == ProdNodeType::Well) {
+            continue;
+        }
+        const auto it = b.find(name);
+        if (it == b.end() || differ(node, it->second)) {
+            changes.push_back(name);
+        }
+    }
+    for (const auto& [name, node] : b) {
+        if ((wells || node.type != ProdNodeType::Well) && a.count(name) == 0) {
+            changes.push_back(name);
+        }
+    }
+    return changes;
+}
+
 // ===========================================================================
 // Explicit instantiations
 // ===========================================================================
@@ -2698,6 +2730,9 @@ template FlatNetworkInput<double> extractFlatNetworkInput<double>(
 
 template FlatNetworkInput<double> restrictFlatNetworkInput<double>(
     const FlatNetworkInput<double>&, const Tree<double>&, const std::unordered_set<std::string>&);
+
+template std::vector<std::string>
+categorizationChanges<double>(const Tree<double>&, const Tree<double>&, bool);
 
 template bool runGroupTreeBalancer<double, BlackOilDefaultFluidSystemIndices>(
     BlackoilWellModelGeneric<double, BlackOilDefaultFluidSystemIndices>&,
@@ -2739,6 +2774,9 @@ template FlatNetworkInput<float> extractFlatNetworkInput<float>(
 
 template FlatNetworkInput<float> restrictFlatNetworkInput<float>(
     const FlatNetworkInput<float>&, const Tree<float>&, const std::unordered_set<std::string>&);
+
+template std::vector<std::string>
+categorizationChanges<float>(const Tree<float>&, const Tree<float>&, bool);
 
 #endif
 

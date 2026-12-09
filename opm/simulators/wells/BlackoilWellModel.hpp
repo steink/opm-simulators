@@ -696,7 +696,8 @@ template<class Scalar> class WellContributions;
             /// of updateWellControlsAndNetworkIteration(): on the first round
             /// the A1 well solves, then the IPR refresh, B (settleGroupTree_()),
             /// B4 (production node pressures as THP limits, the tree balanced at
-            /// them committed) and A3 (well solves at the committed
+            /// them committed, the network solved again while that changes the
+            /// categorization) and A3 (well solves at the committed
             /// constraints). The injection network is left to
             /// updateWellControlsAndNetwork(), after the rounds end. Returns the
             /// same triple as updateWellControlsAndNetworkIteration().
