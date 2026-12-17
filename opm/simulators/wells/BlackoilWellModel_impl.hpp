@@ -1768,26 +1768,32 @@ namespace Opm {
         // balance-and-cache sequence itself.
         //  - No production network: the balancer owns production control, runs
         //    every outer iteration and commits the full tree, rates included.
+        //    The wells have just been solved; with their IPRs from those
+        //    solves, the tree is balanced with the group-tree solve's model of
+        //    the wells at their THP limits (consistent_well_model.md, S5b).
         //  - fixedpoint/newton network: the tree is only cached; standard
         //    switching stays in charge, so it is still gated on
         //    well_group_control_changed.
         if (param_.enable_group_tree_balancer_ && !group_tree_cliff_diagnosis_ran
             && iterCtx.withinNupcol(nupcol)
             && (balancer_commits || well_group_control_changed)) {
-            const auto balancerLimits = prepareWellsForBalancing_(local_deferredLogger);
-            this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ false);
-
-            auto balanced = ProdGroupTreeBalancer::balanceGroupTree(
-                *this,
-                this->summaryState(),
-                reportStepIdx,
-                param_.group_tree_balancer_tolerance_,
-                balancerLimits,
-                local_deferredLogger);
-
             if (has_production_network) {
+                const auto balancerLimits = prepareWellsForBalancing_(local_deferredLogger);
+                this->updateAndCommunicateGroupData(reportStepIdx,
+                                                    /*update_wellgrouptarget*/ false);
+
+                auto balanced = ProdGroupTreeBalancer::balanceGroupTree(
+                    *this,
+                    this->summaryState(),
+                    reportStepIdx,
+                    param_.group_tree_balancer_tolerance_,
+                    balancerLimits,
+                    local_deferredLogger);
                 this->network().setBalancedGroupTree(balanced.tree);
             } else {
+                this->network_.refreshGroupTreeWellModels(dt, /*trial_iprs=*/false);
+                const auto balanced = this->balanceGroupTreeAtThpLimits_(
+                    reportStepIdx, /*model_limits=*/true, local_deferredLogger);
                 balancer_changed = commitBalancedTree_(balanced.tree, /*commitRates=*/true,
                                                        local_deferredLogger);
             }
@@ -2520,18 +2526,27 @@ namespace Opm {
             const auto sumRates = std::accumulate(ws.surface_rates.begin(), ws.surface_rates.end(), Scalar(0));
             if (sumRates == Scalar(0)) continue;
 
-            // With the group-tree network solve: a producer with a THP limit
-            // from the network takes its limit from the solve's model of it,
-            // at that limit, whatever its control mode -- zero where it cannot
-            // lift there: it stays in the tree, and the network solve and its
-            // own solve settle it.
+            // With the model: a producer takes its limit from the group-tree
+            // solve's model of it, whatever its control mode, at its THP limit
+            // (from the network, else the deck's), or from its own limits
+            // alone without one. Where it cannot lift at a THP limit from the
+            // network, its limit is zero: it stays in the tree, and the
+            // network solve and its own solve settle it. Where it cannot lift
+            // at the deck's THP limit, nothing but its own solve settles it:
+            // it keeps the limit below, and its own solve decides whether it
+            // stops. Without a model (no tubing table, no usable IPR), the
+            // estimate below.
             if (modelRates != nullptr) {
-                const auto thp = well->getDynamicThpLimit();
+                const auto thp = well->wellHasTHPConstraints(this->summaryState())
+                    ? std::optional<Scalar>(well->getTHPConstraint(this->summaryState()))
+                    : std::nullopt;
                 const auto data = modelData.find(well->name());
-                if (thp.has_value() && data != modelData.end()) {
+                if (data != modelData.end()) {
                     const auto limit = this->network_.groupTreeBalancerLimit(well->name(), data->second,
-                                                                             *thp, reportStep);
-                    if (limit.has_value()) {
+                                                                             thp, reportStep);
+                    const bool capped_at_own_thp = limit.has_value() && limit->capped
+                        && !well->getDynamicThpLimit().has_value();
+                    if (limit.has_value() && !capped_at_own_thp) {
                         localLimits[well->name()] = {static_cast<int>(limit->mode), limit->value};
                         if (well->parallelWellInfo().isOwner()) {
                             localRates[well->name()] = limit->rates;

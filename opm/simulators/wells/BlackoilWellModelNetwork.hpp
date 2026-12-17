@@ -77,6 +77,13 @@ public:
     void refreshWellNetworkData(const double dt,
                                 const details::DomainScope scope = details::DomainScope::All);
 
+    /// Refresh what the group-tree solve's model of every predicting producer
+    /// is built from (groupTreeWellData()): its implicit IPR and VFP datum
+    /// correction, and with \p trial_iprs the trial IPR of a stopped producer
+    /// (a reopen candidate). For any solver, and without a network: the
+    /// balancer uses the same model (consistent_well_model.md, S5b).
+    void refreshGroupTreeWellModels(const double dt, const bool trial_iprs);
+
     // Pre-step network solve at static reservoir conditions (group and well states might be updated)
     void doPreStepRebalance(DeferredLogger& deferred_logger);
 

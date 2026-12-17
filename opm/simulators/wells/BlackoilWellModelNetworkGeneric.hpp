@@ -322,14 +322,16 @@ public:
     /// A producer's limit for the group-tree balancer from the group-tree
     /// solve's model of it (consistent_well_model.md, S2): the bound on its
     /// bhp with its THP at \p thp and no group share, max(b_T, b_O)
-    /// (GroupTreeWellCurves::bound()), the limit that binds there and the
-    /// rate in that limit's mode, as ProdGroupTreeBalancer measures it (THP
-    /// and BHP: oil + water + gas). Zero where the well cannot lift at \p thp
-    /// (capped). Its rates in the tree are the model's at its current bhp
-    /// (\p wd.bhp): the model's fixed fractions, in which its guide rates and
-    /// RESV coefficients are then evaluated, as the network solve evaluates
-    /// them. nullopt where there is no model: no tubing table, no IPR whose
-    /// FLO falls with bhp, or no phase shares.
+    /// (GroupTreeWellCurves::bound()), or b_O alone without a THP limit
+    /// (\p thp nullopt; S5b), the limit that binds there and the rate in that
+    /// limit's mode, as ProdGroupTreeBalancer measures it (THP and BHP: oil +
+    /// water + gas). Zero where the well cannot lift at \p thp (capped). Its
+    /// rates in the tree are the model's at its current bhp (\p wd.bhp): the
+    /// model's fixed fractions, in which its guide rates and RESV
+    /// coefficients are then evaluated, as the network solve evaluates them.
+    /// nullopt where there is no model: no tubing table, no IPR whose FLO
+    /// falls with bhp, or no phase shares; without a THP limit also where its
+    /// own limits give no bound.
     struct GroupTreeBalancerLimit
     {
         Well::ProducerCMode mode = Well::ProducerCMode::THP;
@@ -339,7 +341,7 @@ public:
     };
     std::optional<GroupTreeBalancerLimit> groupTreeBalancerLimit(const std::string& name,
                                                                  const GroupTreeWellData& wd,
-                                                                 const Scalar thp,
+                                                                 const std::optional<Scalar> thp,
                                                                  const int reportStepIdx) const;
 
     /// Assemble the network Jacobian from the VFP table derivatives instead of

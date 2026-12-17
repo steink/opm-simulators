@@ -1044,7 +1044,7 @@ std::optional<typename BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::Gro
 BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::
 groupTreeBalancerLimit(const std::string& name,
                        const GroupTreeWellData& wd,
-                       const Scalar thp,
+                       const std::optional<Scalar> thp,
                        const int reportStepIdx) const
 {
     using Curves = NetworkSolve::GroupTreeWellCurves<Scalar>;
@@ -1095,7 +1095,20 @@ groupTreeBalancerLimit(const std::string& name,
     }
     model.own_limits = groupTreeOwnLimits(well_model_.schedule().getWell(name, reportStepIdx), resv_coeff);
 
-    const auto bound = curves.bound(model, thp);
+    // Without a THP limit, its own limits alone bound it.
+    typename Curves::Bound bound;
+    if (thp.has_value()) {
+        bound = curves.bound(model, *thp);
+    } else {
+        const auto own = model.ownBound();
+        if (!own.has_value()) {
+            return std::nullopt;
+        }
+        bound.bhp = own->bhp;
+        bound.q = model.ratesAt(own->bhp);
+        for (auto& v : bound.q) { v = std::max(v, Scalar{0}); }
+        bound.mode = own->mode;
+    }
     out.mode = bound.mode;
     out.capped = bound.capped;
     out.value = (bound.mode == CMode::THP || bound.mode == CMode::BHP)

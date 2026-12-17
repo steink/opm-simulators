@@ -165,6 +165,14 @@ refreshWellNetworkData(const double dt, const details::DomainScope scope)
     if (!this->group_tree_solver_ || scope == details::DomainScope::Injection) {
         return;
     }
+    this->refreshGroupTreeWellModels(dt, /*trial_iprs=*/true);
+}
+
+template<typename TypeTag>
+void
+BlackoilWellModelNetwork<TypeTag>::
+refreshGroupTreeWellModels(const double dt, const bool trial_iprs)
+{
     // The group-tree solve needs every producer's rate response to its own
     // bhp. That is the implicit IPR, which the well solve maintains only
     // where its own control logic happens to need it. Refresh it here for
@@ -182,9 +190,11 @@ refreshWellNetworkData(const double dt, const details::DomainScope scope)
         // separate, physically-grounded trial IPR (stopped_ipr_a/b)
         // at the same cadence; a no-op for any well not currently
         // stopped. Not consumed here or by any network solve yet.
-        well->updateStoppedWellTrialIpr(well_model_.simulator(), dt,
-                                        well_model_.groupStateHelper(),
-                                        well_model_.wellState());
+        if (trial_iprs) {
+            well->updateStoppedWellTrialIpr(well_model_.simulator(), dt,
+                                            well_model_.groupStateHelper(),
+                                            well_model_.wellState());
+        }
         // The tubing table's datum is not the well's reference
         // depth; the well's thp evaluation corrects for it and
         // the network system has to apply the same.

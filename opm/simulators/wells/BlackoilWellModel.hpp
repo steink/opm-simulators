@@ -721,8 +721,8 @@ template<class Scalar> class WellContributions;
 
             /// One balance of the group tree at the wells' current THP limits,
             /// handed to the network (setBalancedGroupTree()). With
-            /// \p model_limits the network wells' limits and rates come from the
-            /// network solve's model of them (prepareWellsForBalancing_()'s
+            /// \p model_limits the wells' limits and rates come from the
+            /// group-tree solve's model of them (prepareWellsForBalancing_()'s
             /// modelRates).
             ProdGroupTreeBalancer::BalancedTree<Scalar>
             balanceGroupTreeAtThpLimits_(const int reportStepIdx,
@@ -933,14 +933,15 @@ template<class Scalar> class WellContributions;
             /// @param deferred_logger For IPR-update failures, logged and skipped rather
             ///   than thrown (every rank must still reach gatherWellLimits_()'s comm.sum()).
             /// @param modelRates With a production network solved by the group-tree
-            ///   solver (consistent_well_model.md, S2): the open producers with a THP
-            ///   limit from the network take their limit from the network solve's model
-            ///   of them instead (BlackoilWellModelNetworkGeneric::groupTreeBalancerLimit(),
-            ///   at their current THP limit, the committed node pressure; zero where
-            ///   they cannot lift there), and their rates in the tree from it, returned
-            ///   here, the same on every rank. The caller passes them on as the
-            ///   balancer's rateOverride. The IPRs must be fresh
-            ///   (refreshWellNetworkData()).
+            ///   solver, or without a production network (consistent_well_model.md,
+            ///   S2, S5b): the open producers with a model take their limit from the
+            ///   group-tree solve's model of them instead
+            ///   (BlackoilWellModelNetworkGeneric::groupTreeBalancerLimit(), at their
+            ///   current THP limit -- the committed node pressure, else the deck's --
+            ///   or from their own limits alone without one; zero where they cannot
+            ///   lift there), and their rates in the tree from it, returned here, the
+            ///   same on every rank. The caller passes them on as the balancer's
+            ///   rateOverride. The IPRs must be fresh (refreshGroupTreeWellModels()).
             /// @return The globally-consistent limits map (see gatherWellLimits_()).
             std::unordered_map<std::string, std::pair<int, Scalar>>
             prepareWellsForBalancing_(DeferredLogger& deferred_logger,
