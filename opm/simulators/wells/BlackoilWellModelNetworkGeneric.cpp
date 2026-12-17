@@ -341,8 +341,8 @@ gatherWellNetworkDataForGroupTree(const int reportStepIdx) const
     // ipr, three trial ipr_a, three trial ipr_b, tubing-table datum correction,
     // bhp the trial ipr was taken at, phase shares (set, three shares), three
     // reference rates, explicit WFR and GFR, current bhp, explicit lookup
-    // (0 none, 1 below the first FLO value, 2 everywhere).
-    constexpr int kEntries = 31;
+    // (0 none, 1 below the first FLO value, 2 everywhere), ALQ.
+    constexpr int kEntries = 32;
     std::vector<Scalar> shared(candidates.size() * kEntries, Scalar{0});
     for (std::size_t i = 0; i < candidates.size(); ++i) {
         const auto it = local.find(candidates[i].name);
@@ -383,6 +383,8 @@ gatherWellNetworkDataForGroupTree(const int reportStepIdx) const
         if (!it->second->wellIsStopped() && !it->second->awaitsFlow(ws)) {
             e[29] = ws.bhp;
         }
+        // The ALQ its own tubing lookups use (the deck's, or gas lift's).
+        e[31] = it->second->getALQ(well_model_.wellState());
         // Individual + THP is the only case this ever matters for (see
         // extractFlatNetworkInput()'s own doc comment on networkThpWells);
         // harmless to compute unconditionally for every well.
@@ -505,10 +507,7 @@ gatherWellNetworkDataForGroupTree(const int reportStepIdx) const
         data.efficiency = candidates[i].efficiency * e[8];
         data.vfp_table = candidates[i].vfp_table;
         data.vfp_dp = e[18];
-        // The alq a Thp well's tubing table sees is decided elsewhere (WLIFTOPT
-        // gas lift, or a fixed deck value); left at its default (0) here, same
-        // as every "unproblematic wells" test so far -- revisit once gas lift
-        // needs to reach GroupTreeSystem's own solve.
+        data.alq = e[31];
         for (int ph = 0; ph < Sys::NP; ++ph) {
             data.ipr_a[ph] = e[2 + ph];
             data.ipr_b[ph] = e[5 + ph];
