@@ -2011,3 +2011,350 @@ BOOST_FIXTURE_TEST_CASE(group_allocations, Fixture)
     BOOST_REQUIRE(negative_allocations.front().lambda.has_value());
     BOOST_CHECK_LT(*negative_allocations.front().lambda, 0.0);
 }
+
+namespace {
+
+// A subsea manifold (GroupTreeSystem::Manifold) at node B1, its branch to
+// the terminal (10 bar) on table 3 or none (9999), with oil-only Thp wells
+// on table 3 at it. A FLD manifold shares the ORAT target of an Active node
+// PLAT, with or without a group-controlled well A at a node N1 of its own.
+struct ManifoldCase
+{
+    using Sys = GroupTreeSystem<double>;
+    static constexpr double m3d = 1.0 / 86400.0;
+
+    ManifoldCase(const VFPProdProperties<double>& props, const int branch_table)
+        : sys(props)
+    {
+        node = sys.addNode(Node{"B1", /*parent=*/0, branch_table, /*efficiency=*/1.0});
+        sys.setTerminalPressure(10.0 * unit::barsa);
+    }
+    Sys::Well well(const std::string& name, const int at, const Sys::WellKind kind,
+                   const double pi_m3d_per_bar, const double shutin_bar) const
+    {
+        Sys::Well w;
+        w.name = name;
+        w.node = at;
+        w.kind = kind;
+        w.vfp_table = 3;
+        w.network_thp = true;
+        w.ipr_b[Sys::kOil] = -pi_m3d_per_bar * m3d / unit::barsa;
+        w.ipr_a[Sys::kOil] = pi_m3d_per_bar * m3d * shutin_bar;
+        return w;
+    }
+    int thpWell(const std::string& name, const double pi, const double shutin,
+                const std::optional<double> orat_limit_m3d = std::nullopt)
+    {
+        auto w = well(name, node, Sys::WellKind::Thp, pi, shutin);
+        if (orat_limit_m3d.has_value()) {
+            w.own_limits = SwitchingCase::oratLimit(*orat_limit_m3d);
+        }
+        return sys.addWell(w);
+    }
+    int ownTarget(const double orat_m3d)
+    {
+        Sys::Manifold m;
+        m.name = "B1";
+        m.node = node;
+        m.mode = Opm::Well::ProducerCMode::ORAT;
+        m.target = orat_m3d * m3d;
+        return sys.addManifold(m);
+    }
+    void fldUnder(const double target_m3d, const double guide_m3d,
+                  const std::optional<double> group_well_guide_m3d)
+    {
+        Sys::ActiveNode plat;
+        plat.name = "PLAT";
+        plat.mode = Opm::Well::ProducerCMode::ORAT;
+        plat.target = target_m3d * m3d;
+        active = sys.addActiveNode(plat);
+        if (group_well_guide_m3d.has_value()) {
+            const int n1
+                = sys.addNode(Node{"N1", /*parent=*/0, /*vfp_table=*/3, /*efficiency=*/1.0});
+            auto a = well("A", n1, Sys::WellKind::Group, 20.0, 120.0);
+            a.active_node = active;
+            a.guide_rate = *group_well_guide_m3d * m3d;
+            group_well = sys.addWell(a);
+            sys.activeNode(active).own_wells.push_back(group_well);
+        }
+        Sys::Manifold m;
+        m.name = "B1";
+        m.node = node;
+        m.active_node = active;
+        m.guide_rate = guide_m3d * m3d;
+        const int idx = sys.addManifold(m);
+        sys.activeNode(active).manifolds.emplace_back(idx, 1.0);
+    }
+    std::unordered_map<std::string, Sys::IndividualLimits> limits() const
+    {
+        std::unordered_map<std::string, Sys::IndividualLimits> out;
+        for (const auto& w : sys.wells()) {
+            if (w.own_limits.has_value()) {
+                out.emplace(w.name, *w.own_limits);
+            }
+        }
+        return out;
+    }
+
+    Sys sys;
+    int node = -1;
+    int active = -1;
+    int group_well = -1;
+};
+
+double oilRate(const Result<double>& result, const int w)
+{
+    return result.well_phase_rates[w][GroupTreeSystem<double>::kOil];
+}
+
+// Each well at the manifold on its THP row (\p on_thp) on its tubing curve
+// at the manifold's THP, and the node on its branch at the total of all of
+// them (\p wells).
+void checkManifoldCurves(const VFPProdProperties<double>& props, const Result<double>& result,
+                         const int branch_table, const std::vector<int>& wells,
+                         const std::vector<int>& on_thp)
+{
+    const double theta = result.wellhead_pressure[1];
+    double total = 0.0;
+    for (const int w : wells) {
+        total += result.well_phase_rates[w][0];
+    }
+    for (const int w : on_thp) {
+        const auto& q = result.well_phase_rates[w];
+        BOOST_CHECK_CLOSE(result.well_bhp[w],
+                          props.bhp(3, -q[1], -q[0], -q[2], theta, 0.0, 0.0, 0.0, false), 1e-6);
+    }
+    const double p = branch_table == NoTable
+        ? 10.0 * unit::barsa
+        : props.bhp(3, 0.0, -total, 0.0, 10.0 * unit::barsa, 0.0, 0.0, 0.0, false);
+    BOOST_CHECK_CLOSE(result.node_pressure[1], p, 1e-6);
+}
+
+} // namespace
+
+// A subsea manifold with its own target: met with the choke active (its THP
+// above its node's pressure); a target above what its wells produce with the
+// choke open leaves it open (its THP at its node's pressure), the same as
+// without the manifold. Its branch with a table and without (9999).
+BOOST_FIXTURE_TEST_CASE(manifold_with_own_target, Fixture)
+{
+    for (const int branch : {3, NoTable}) {
+        for (const double target : {900.0, 2000.0}) {
+            BOOST_TEST_INFO("branch " << branch << ", target " << target);
+            ManifoldCase c(props, branch);
+            const int w1 = c.thpWell("W1", 10.0, 100.0);
+            const int w2 = c.thpWell("W2", 5.0, 80.0);
+            auto open = c.sys;   // no manifold
+            c.ownTarget(target);
+            c.sys.finalize();
+            const std::vector<double> guess{20.0 * unit::barsa};
+            auto sys = c.sys;
+            const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+            BOOST_REQUIRE(result.converged);
+            checkManifoldCurves(props, result, branch, {w1, w2}, {w1, w2});
+            const double p = result.node_pressure[1];
+            const double theta = result.wellhead_pressure[1];
+            const double total = oilRate(result, w1) + oilRate(result, w2);
+            if (target < 1000.0) {
+                BOOST_CHECK_GT(theta, p + 1.0 * unit::barsa);
+                BOOST_CHECK_CLOSE(total, target * ManifoldCase::m3d, 1e-6);
+            } else {
+                BOOST_CHECK_CLOSE(theta, p, 1e-6);
+                BOOST_CHECK_LT(total, target * ManifoldCase::m3d);
+                open.finalize();
+                const auto plain = NetworkSolve::solve(open, guess, kParams, FullStep{});
+                BOOST_REQUIRE(plain.converged);
+                BOOST_CHECK_CLOSE(p, plain.node_pressure[1], 1e-6);
+                BOOST_CHECK_CLOSE(oilRate(result, w1), oilRate(plain, w1), 1e-6);
+                BOOST_CHECK_CLOSE(oilRate(result, w2), oilRate(plain, w2), 1e-6);
+            }
+            BOOST_CHECK(sys.checkCategorization(result, {}, noGuideRate).empty());
+            checkAnalyticJacobian(c.sys, guess, result);
+        }
+    }
+}
+
+// A well at the manifold that would produce above its own limit at the
+// manifold's THP is held at the limit (branch O); the others meet the rest
+// of the target on their THP rows, the choke active.
+BOOST_FIXTURE_TEST_CASE(manifold_well_on_own_limit, Fixture)
+{
+    for (const int branch : {3, NoTable}) {
+        BOOST_TEST_INFO("branch " << branch);
+        ManifoldCase c(props, branch);
+        const int w1 = c.thpWell("W1", 10.0, 100.0, 500.0);
+        const int w2 = c.thpWell("W2", 5.0, 80.0);
+        c.ownTarget(750.0);
+        c.sys.setWellSwitching(true);
+        c.sys.setContinuousRows(true);
+        c.sys.finalize();
+        const std::vector<double> guess{20.0 * unit::barsa};
+        auto sys = c.sys;
+        const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+        BOOST_REQUIRE(result.converged);
+        BOOST_CHECK_EQUAL(sys.controlLetter(w1), 'O');
+        BOOST_CHECK_EQUAL(sys.controlLetter(w2), 'T');
+        BOOST_CHECK_CLOSE(oilRate(result, w1), 500.0 * ManifoldCase::m3d, 1e-6);
+        BOOST_CHECK_CLOSE(oilRate(result, w2), 250.0 * ManifoldCase::m3d, 1e-6);
+        BOOST_CHECK_GT(result.wellhead_pressure[1], result.node_pressure[1] + 1.0 * unit::barsa);
+        checkManifoldCurves(props, result, branch, {w1, w2}, {w2});
+        BOOST_CHECK(sys.checkCategorization(result, c.limits(), noGuideRate).empty());
+        checkAnalyticJacobian(c.sys, guess, result);
+    }
+}
+
+// A FLD manifold shares its Active node's target with a group-controlled
+// well: at its share guide rate * lambda with its choke active; with a
+// share above what it produces with the choke open, the choke open and the
+// group well taking up the rest. With and without switching.
+BOOST_FIXTURE_TEST_CASE(fld_manifold_with_group_well, Fixture)
+{
+    struct Case { double target, guide_m, guide_a; bool active; };
+    for (const int branch : {3, NoTable}) {
+        for (const auto& k :
+             {Case{1450.0, 900.0, 600.0, true}, Case{1900.0, 1400.0, 500.0, false}}) {
+            for (const bool switching : {false, true}) {
+                BOOST_TEST_INFO("branch " << branch << ", target " << k.target
+                                          << ", switching " << switching);
+                ManifoldCase c(props, branch);
+                const int w1 = c.thpWell("W1", 10.0, 100.0);
+                const int w2 = c.thpWell("W2", 5.0, 80.0);
+                c.fldUnder(k.target, k.guide_m, k.guide_a);
+                c.sys.setWellSwitching(switching);
+                c.sys.setContinuousRows(switching);
+                c.sys.finalize();
+                const std::vector<double> guess{20.0 * unit::barsa, 20.0 * unit::barsa};
+                auto sys = c.sys;
+                const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+                BOOST_REQUIRE(result.converged);
+                checkManifoldCurves(props, result, branch, {w1, w2}, {w1, w2});
+                const double qa = oilRate(result, c.group_well);
+                const double qm = oilRate(result, w1) + oilRate(result, w2);
+                const double lambda = qa / (k.guide_a * ManifoldCase::m3d);
+                BOOST_CHECK_CLOSE(qa + qm, k.target * ManifoldCase::m3d, 1e-6);
+                const double p = result.node_pressure[1];
+                const double theta = result.wellhead_pressure[1];
+                if (k.active) {
+                    BOOST_CHECK_GT(theta, p + 1.0 * unit::barsa);
+                    BOOST_CHECK_CLOSE(qm, k.guide_m * ManifoldCase::m3d * lambda, 1e-6);
+                } else {
+                    BOOST_CHECK_CLOSE(theta, p, 1e-6);
+                    BOOST_CHECK_LT(qm, k.guide_m * ManifoldCase::m3d * lambda);
+                }
+                BOOST_CHECK(sys.checkCategorization(result, {}, noGuideRate).empty());
+                checkAnalyticJacobian(c.sys, guess, result);
+            }
+        }
+    }
+}
+
+// A FLD manifold alone on its Active node's share: the choke active below
+// what it produces open; above it, the choke open and lambda clamped at
+// saturation, the node unable to meet its target -- which the check says.
+BOOST_FIXTURE_TEST_CASE(fld_manifold_alone, Fixture)
+{
+    for (const int branch : {3, NoTable}) {
+        for (const double target : {870.0, 2000.0}) {
+            for (const bool switching : {false, true}) {
+                BOOST_TEST_INFO("branch " << branch << ", target " << target
+                                          << ", switching " << switching);
+                ManifoldCase c(props, branch);
+                const int w1 = c.thpWell("W1", 10.0, 100.0);
+                const int w2 = c.thpWell("W2", 5.0, 80.0);
+                c.fldUnder(target, 1000.0, std::nullopt);
+                c.sys.setWellSwitching(switching);
+                c.sys.setContinuousRows(switching);
+                c.sys.finalize();
+                const std::vector<double> guess{20.0 * unit::barsa};
+                auto sys = c.sys;
+                const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+                BOOST_REQUIRE(result.converged);
+                checkManifoldCurves(props, result, branch, {w1, w2}, {w1, w2});
+                const double qm = oilRate(result, w1) + oilRate(result, w2);
+                const double p = result.node_pressure[1];
+                const double theta = result.wellhead_pressure[1];
+                const auto issues = sys.checkCategorization(result, {}, noGuideRate);
+                if (target < 1000.0) {
+                    BOOST_CHECK_GT(theta, p + 1.0 * unit::barsa);
+                    BOOST_CHECK_CLOSE(qm, target * ManifoldCase::m3d, 1e-6);
+                    BOOST_CHECK(issues.empty());
+                } else {
+                    BOOST_CHECK_CLOSE(theta, p, 1e-6);
+                    BOOST_CHECK_LT(qm, target * ManifoldCase::m3d);
+                    BOOST_REQUIRE_EQUAL(issues.size(), 1U);
+                    using Kind = GroupTreeSystem<double>::CategorizationIssue::Kind;
+                BOOST_CHECK(issues.front().kind == Kind::ActiveCannotMeet);
+                }
+                checkAnalyticJacobian(c.sys, guess, result);
+            }
+        }
+    }
+}
+
+// The check finds a manifold's THP below its node's pressure, and its
+// production off its target.
+BOOST_FIXTURE_TEST_CASE(categorization_check_manifold, Fixture)
+{
+    using Kind = GroupTreeSystem<double>::CategorizationIssue::Kind;
+    ManifoldCase c(props, 3);
+    const int w1 = c.thpWell("W1", 10.0, 100.0);
+    const int w2 = c.thpWell("W2", 5.0, 80.0);
+    c.ownTarget(900.0);
+    c.sys.finalize();
+    const std::vector<double> guess{20.0 * unit::barsa};
+    const auto result = NetworkSolve::solve(c.sys, guess, kParams, FullStep{});
+    BOOST_REQUIRE(result.converged);
+    BOOST_CHECK(c.sys.checkCategorization(result, {}, noGuideRate).empty());
+
+    auto below = result;
+    below.wellhead_pressure[1] = below.node_pressure[1] - 1.0 * unit::barsa;
+    const auto issues_below = c.sys.checkCategorization(below, {}, noGuideRate);
+    BOOST_REQUIRE_EQUAL(issues_below.size(), 1U);
+    BOOST_CHECK(issues_below.front().kind == Kind::ManifoldThpBelowNode);
+
+    for (const double factor : {0.9, 1.1}) {
+        auto off = result;
+        for (const int w : {w1, w2}) {
+            off.well_phase_rates[w][0] *= factor;
+        }
+        const auto issues = c.sys.checkCategorization(off, {}, noGuideRate);
+        BOOST_REQUIRE_EQUAL(issues.size(), 1U);
+        BOOST_CHECK(issues.front().kind == Kind::ManifoldOffTarget);
+        BOOST_CHECK_CLOSE(issues.front().bound, 900.0 * ManifoldCase::m3d, 1e-9);
+    }
+}
+
+// What finalize() requires of a manifold: a node of its own, a FLD
+// manifold counted by its Active node, no group-controlled well at it, and
+// its wells counted through it rather than as members.
+BOOST_FIXTURE_TEST_CASE(manifold_input_checks, Fixture)
+{
+    {
+        ManifoldCase c(props, 3);
+        c.ownTarget(900.0);
+        c.ownTarget(900.0);
+        BOOST_CHECK_THROW(c.sys.finalize(), std::invalid_argument);
+    }
+    {
+        ManifoldCase c(props, 3);
+        c.fldUnder(900.0, 1000.0, std::nullopt);
+        c.sys.activeNode(c.active).manifolds.clear();
+        BOOST_CHECK_THROW(c.sys.finalize(), std::invalid_argument);
+    }
+    {
+        ManifoldCase c(props, 3);
+        c.fldUnder(900.0, 1000.0, std::nullopt);
+        auto g = c.well("G", c.node, GroupTreeSystem<double>::WellKind::Group, 10.0, 100.0);
+        g.active_node = c.active;
+        g.guide_rate = 100.0 * ManifoldCase::m3d;
+        c.sys.activeNode(c.active).own_wells.push_back(c.sys.addWell(g));
+        BOOST_CHECK_THROW(c.sys.finalize(), std::invalid_argument);
+    }
+    {
+        ManifoldCase c(props, 3);
+        c.fldUnder(900.0, 1000.0, std::nullopt);
+        const int w = c.thpWell("W1", 10.0, 100.0);
+        c.sys.activeNode(c.active).member_wells.emplace_back(w, 1.0);
+        BOOST_CHECK_THROW(c.sys.finalize(), std::invalid_argument);
+    }
+}

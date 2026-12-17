@@ -846,6 +846,7 @@ solveGroupTree(const Network::ExtNetwork& network,
         }
         result.residual = result.best_residual;
         result.node_pressure = result.best_node_pressure;
+        result.wellhead_pressure = result.best_wellhead_pressure;
         result.well_rate = result.best_well_rate;
         result.well_phase_rates = result.best_well_phase_rates;
         result.well_bhp = result.best_well_bhp;

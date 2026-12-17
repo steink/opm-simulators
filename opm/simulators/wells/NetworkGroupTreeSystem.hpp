@@ -35,6 +35,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -54,8 +55,9 @@ namespace Opm::NetworkSolve {
 /// (Part 1b) yet. Lift-cliff handling (Part 3) is opt-in per Thp well: one
 /// with a Well::ipr_slope_limit set solves its row against the slope-limited
 /// tubing curve (VFPProdProperties::bhp_with_slope_limit()) instead of the
-/// real table -- see thpWellResidualRow(). No autochoke either. Every well
-/// has one of three kinds:
+/// real table -- see thpWellResidualRow(). A subsea manifold (autochoke) has
+/// an unknown of its own, its wells' common THP (Manifold). Every well has
+/// one of three kinds:
 ///  - Pinned:  a fixed, already-known rate (an Individual well, its own limit
 ///             binds) -- no unknown of its own at all; with
 ///             setWellSwitching(), a flowing one that can switch gets a bhp
@@ -96,8 +98,9 @@ public:
         // Group only: the efficiency its rate counts with in its active
         // node's target -- group control's WEFAC and the GEFACs of the groups
         // between (the balancer's FlatWellShare::efficiency), which differ
-        // from the network's where WEFAC/GEFAC say NO for the network. Unset:
-        // efficiency.
+        // from the network's where WEFAC/GEFAC say NO for the network. A well
+        // at a manifold's node: in the manifold's production (Manifold).
+        // Unset: efficiency.
         std::optional<Scalar> target_efficiency;
 
         std::array<Scalar, NP> fixed_q{}; // Pinned only: the well's own (pre-efficiency) rate
@@ -158,6 +161,36 @@ public:
         // for both kinds.
         std::vector<std::pair<int, Scalar>> member_wells;       // (index into wells_, efficiency)
         std::vector<std::pair<int, Scalar>> active_children;   // (index into activeNodes_, efficiency)
+        // Subsea manifolds counting toward this node's sum: their production
+        // (manifoldTotal()), with the efficiency of the manifold's group. A
+        // FLD manifold must be in the list of its own Active node.
+        std::vector<std::pair<int, Scalar>> manifolds;   // (index into manifolds_, efficiency)
+    };
+
+    /// A subsea manifold (an autochoke on a well group's node, NODEPROP item
+    /// 3): the wells at its node produce at a common THP theta, an unknown of
+    /// its own, which the choke takes down to the node's pressure p (the node
+    /// keeps its branch row). theta's row is min(theta - p, s (t - M)) = 0
+    /// (manifoldResidualRow()): the choke open, theta = p and the production
+    /// M at most the target t; or the choke active, theta > p and M = t. M is
+    /// the production of the wells at the node in the target's mode, each
+    /// with its target efficiency (Well::target_efficiency); t is the
+    /// manifold's own target, or for a FLD manifold its share guide_rate *
+    /// lambda of its Active node, measured in that node's mode. The wells at
+    /// the node are not available for group control (no Group well there,
+    /// no group branch); they count toward an Active node's sum through the
+    /// manifold (ActiveNode::manifolds), never as member wells.
+    struct Manifold
+    {
+        std::string name;                       // its group
+        int node = 0;                           // index into nodes_
+        // Own target: its mode, its value and (RESV only) its coefficients.
+        ::Opm::Well::ProducerCMode mode{::Opm::Well::ProducerCMode::CMODE_UNDEFINED};
+        Scalar target = 0;
+        std::array<Scalar, NP> resv_coeff{};
+        int active_node = -1;                   // FLD: index into activeNodes_
+        Scalar guide_rate = 0;                  // FLD: t = guide_rate * lambda
+        Scalar start_thp = 0;                   // where theta starts (0: at the node's pressure)
     };
 
     explicit GroupTreeSystem(const VFPProdProperties<Scalar>& props) : props_(&props) {}
@@ -339,6 +372,13 @@ public:
     }
     int addWell(Well w) { wells_.push_back(std::move(w)); return static_cast<int>(wells_.size()) - 1; }
     int addActiveNode(ActiveNode a) { activeNodes_.push_back(std::move(a)); return static_cast<int>(activeNodes_.size()) - 1; }
+    /// A subsea manifold at its node (Manifold): at most one per node, after
+    /// the node and before finalize().
+    int addManifold(Manifold m)
+    {
+        manifolds_.push_back(std::move(m));
+        return static_cast<int>(manifolds_.size()) - 1;
+    }
     void setTerminalPressure(const Scalar p) { terminal_pressure_ = p; }
 
     ActiveNode& activeNode(const int i) { return activeNodes_[i]; }
@@ -426,7 +466,7 @@ public:
             o.name = well.name;
             o.q = result.well_phase_rates[w];
             o.bhp = result.well_bhp[w];
-            o.thp = result.node_pressure[well.node];
+            o.thp = wellThp(static_cast<int>(w), result);
             const bool flows = std::any_of(o.q.begin(), o.q.end(),
                                            [](const Scalar r) { return r > Scalar{0}; });
             o.at_shutin = !flows || o.bhp >= well.bhp_shutin - Scalar{1.0e-3} * unit::barsa;
@@ -620,6 +660,8 @@ public:
 
     void finalize()
     {
+        finalizeManifolds();
+
         // Wells that switch between their branches (setWellSwitching()): a
         // switchable Group or Pinned well with a THP row needs what a Thp
         // well has for it.
@@ -648,8 +690,11 @@ public:
             }
             const bool has_thp = well.kind == WellKind::Thp
                 || (well.network_thp && well.node > 0 && well.vfp_table != NoTable && falls(well));
+            // Not at a manifold's node: its wells are not available for
+            // group control.
             const bool has_group = well.kind == WellKind::Group
-                || (well.group_node >= 0 && well.group_guide_rate > Scalar{0});
+                || (well.group_node >= 0 && well.group_guide_rate > Scalar{0}
+                    && !atManifold(w));
             const int branches = int{has_thp} + int{has_group} + int{own.has_value()};
             if (branches < 2) {
                 continue;
@@ -672,7 +717,8 @@ public:
                 switchable_member = switchable_member
                     || (has_group_branch_[w] && wells_[w].group_node == static_cast<int>(k));
             }
-            if (!activeNodes_[k].own_wells.empty() || switchable_member) {
+            if (!activeNodes_[k].own_wells.empty() || switchable_member
+                || !group_manifolds_[k].empty()) {
                 lambda_slot_[k] = num_lambdas_++;
             }
         }
@@ -701,11 +747,7 @@ public:
                     group_members_[k].push_back({w, eff});
                 }
             }
-            Scalar sum = 0;
-            for (const auto& [w, eff] : group_members_[k]) {
-                sum += eff * groupGuideRate(w);
-            }
-            clamp_slope_[k] = sum / ((a.target > Scalar{0}) ? a.target : Scalar{1});
+            clamp_slope_[k] = guideRateSum(k) / ((a.target > Scalar{0}) ? a.target : Scalar{1});
         }
 
         // Topology and column lookups, so residual() and jacobian() need not
@@ -809,12 +851,18 @@ public:
     }
 
     /// Start every Thp well at its bhp in \p result (a converged solve of
-    /// this system).
+    /// this system), every manifold at its THP.
     void setStartFromResult(const Result<Scalar>& result)
     {
         for (std::size_t w = 0; w < wells_.size(); ++w) {
             if (wells_[w].kind == WellKind::Thp) {
                 wells_[w].start_bhp = result.well_bhp[w];
+            }
+        }
+        // And every manifold at its THP there.
+        if (!result.wellhead_pressure.empty()) {
+            for (auto& mf : manifolds_) {
+                mf.start_thp = result.wellhead_pressure[mf.node];
             }
         }
     }
@@ -864,6 +912,8 @@ public:
             PinnedOverCapacity,  // a fixed-rate well above what its tubing lifts at its node pressure (in FLO)
             ActiveOverTarget,    // an Active group without a row (no lever) whose members exceed its target
             ActiveCannotMeet,    // an Active group whose members cannot reach its target at their bounds
+            ManifoldOffTarget,   // a manifold off its target with its choke active, above it open
+            ManifoldThpBelowNode,   // a manifold's THP below its node's pressure (mode THP)
         };
         Kind kind{Kind::NegativeLambda};
         std::string name;
@@ -903,6 +953,7 @@ public:
         for (int k = 0; k < numActiveNodes(); ++k) {
             addActiveNodeIssues(k, result, limits, guideRate, tol, out);
         }
+        addManifoldIssues(result, tol, out);
         return out;
     }
 
@@ -1023,7 +1074,7 @@ private:
                 || !flows(q)) {
                 continue;
             }
-            const auto cap = capacityAtNodePressure(w, result.node_pressure[well.node]);
+            const auto cap = capacityAtNodePressure(w, wellThp(w, result));
             if (!cap.has_value()) {
                 continue;
             }
@@ -1035,6 +1086,47 @@ private:
             if (exceeds(flo(q), bound, tol)) {
                 out.push_back({CategorizationIssue::Kind::PinnedOverCapacity, well.name, flo(q),
                                bound, ::Opm::Well::ProducerCMode::CMODE_UNDEFINED});
+            }
+        }
+    }
+
+    /// Each manifold's THP against its node's pressure, and its production
+    /// against its target: equal with the choke active (the THP above the
+    /// node's pressure), at most the target with it open. A FLD manifold's
+    /// target is its share at the lambda of its Active node's rates
+    /// (lambdaFromRates()), not checked without one.
+    void addManifoldIssues(const Result<Scalar>& result,
+                           const CategorizationTolerance& tol,
+                           std::vector<CategorizationIssue>& out) const
+    {
+        using Issue = CategorizationIssue;
+        using CMode = ::Opm::Well::ProducerCMode;
+        if (result.wellhead_pressure.empty()) {
+            return;
+        }
+        for (int m = 0; m < numManifolds(); ++m) {
+            const auto& mf = manifolds_[m];
+            const Scalar theta = result.wellhead_pressure[mf.node];
+            const Scalar p = result.node_pressure[mf.node];
+            if (theta < p - tol.pressure) {
+                out.push_back({Issue::Kind::ManifoldThpBelowNode, mf.name, theta, p, CMode::THP});
+            }
+            std::optional<Scalar> target = mf.target;
+            CMode mode = mf.mode;
+            if (mf.active_node >= 0) {
+                const auto lambda = lambdaFromRates(mf.active_node, result.well_phase_rates);
+                target = lambda.has_value() ? std::optional<Scalar>(mf.guide_rate * *lambda)
+                                            : std::nullopt;
+                mode = activeNodes_[mf.active_node].mode;
+            }
+            if (!target.has_value()) {
+                continue;
+            }
+            const Scalar total
+                = manifoldTotalFromRates(m, result.well_phase_rates, manifoldWeights(m));
+            const bool active = theta > p + tol.pressure;
+            if (exceeds(total, *target, tol) || (active && exceeds(*target, total, tol))) {
+                out.push_back({Issue::Kind::ManifoldOffTarget, mf.name, total, *target, mode});
             }
         }
     }
@@ -1072,7 +1164,7 @@ private:
         for (const int w : a.own_wells) {
             const Scalar v = projectOnMode(q[w], weights);
             std::optional<Scalar> bound;
-            if (const auto cap = capacityAtNodePressure(w, result.node_pressure[wells_[w].node])) {
+            if (const auto cap = capacityAtNodePressure(w, wellThp(w, result))) {
                 bound = cap->on_real_curve ? std::max(projectOnMode(cap->q, weights), Scalar{0}) : Scalar{0};
                 if (v > Scalar{0} && exceeds(v, *bound, tol)) {
                     out.push_back({Issue::Kind::GroupOverCapacity, wells_[w].name, v, *bound, a.mode});
@@ -1105,6 +1197,36 @@ private:
         for (const auto& [child, eff] : a.active_children) {
             attainable += eff * activeNodeTotalFromRates(child, q, weights);
         }
+        // A manifold on this node's share with its choke open, its wells at
+        // the least of their capacity at the node's pressure and their own
+        // limits; one with its own target as solved.
+        for (const auto& [m, eff] : a.manifolds) {
+            const auto& mf = manifolds_[m];
+            if (mf.active_node != k) {
+                attainable += eff * manifoldTotalFromRates(m, q, weights);
+                continue;
+            }
+            for (const int w : wells_at_[mf.node]) {
+                std::optional<Scalar> bound;
+                if (!hasBhp(w)) {
+                    bound = projectOnMode(q[w], weights);   // fixed
+                } else if (const auto cap
+                           = capacityAtNodePressure(w, result.node_pressure[mf.node])) {
+                    bound = cap->on_real_curve ? std::max(projectOnMode(cap->q, weights), Scalar{0})
+                                               : Scalar{0};
+                }
+                if (const auto it = limits.find(wells_[w].name); it != limits.end() && hasBhp(w)) {
+                    if (const auto lim = limitInMode(wells_[w], it->second, weights, q[w])) {
+                        bound = bound.has_value() ? std::min(*bound, *lim) : *lim;
+                    }
+                }
+                if (!bound.has_value()) {
+                    bounded = false;
+                    continue;
+                }
+                attainable += eff * targetEfficiency(w) * std::max(*bound, Scalar{0});
+            }
+        }
         if (bounded && exceeds(a.target, attainable, tol)) {
             out.push_back({Issue::Kind::ActiveCannotMeet, a.name, attainable, a.target, a.mode});
         }
@@ -1117,8 +1239,8 @@ private:
     }
 
     /// Active node \p k's lambda at the well rates \p q, from its own wells
-    /// (each is at guide_rate * lambda in the node's mode); nullopt without
-    /// own wells.
+    /// (each is at guide_rate * lambda in the node's mode) or a FLD manifold
+    /// with its choke active; nullopt without either.
     std::optional<Scalar> lambdaFromRates(const int k, const std::vector<std::array<Scalar, NP>>& q) const
     {
         const auto& a = activeNodes_[k];
@@ -1126,6 +1248,12 @@ private:
         for (const auto& [w, eff] : group_members_[k]) {
             if (on_group_[w] && groupGuideRate(w) > Scalar{0}) {
                 return projectOnMode(q[w], weights) / groupGuideRate(w);
+            }
+        }
+        // Or a FLD manifold at its share: its choke active.
+        for (const auto& [m, eff] : group_manifolds_[k]) {
+            if (choke_active_[m] && manifolds_[m].guide_rate > Scalar{0}) {
+                return manifoldTotalFromRates(m, q, weights) / manifolds_[m].guide_rate;
             }
         }
         return std::nullopt;
@@ -1146,6 +1274,9 @@ private:
         }
         for (const auto& [child, eff] : a.active_children) {
             sum += eff * activeNodeTotalFromRates(child, q, weights);
+        }
+        for (const auto& [m, eff] : a.manifolds) {
+            sum += eff * manifoldTotalFromRates(m, q, weights);
         }
         return sum;
     }
@@ -1217,7 +1348,7 @@ private:
     {
         Scalar b = std::numeric_limits<Scalar>::lowest();
         if (has_thp_branch_[w]) {
-            b = std::max(b, thpBound(w, x[pIdx(wells_[w].node)]).bhp);
+            b = std::max(b, thpBound(w, wellThp(w, x)).bhp);
         }
         if (has_group_branch_[w]) {
             b = std::max(b, groupBhp(w, x));
@@ -1233,6 +1364,183 @@ private:
     bool continuousRow(const int w) const
     {
         return continuous_rows_ && (has_thp_branch_[w] || switchable_[w]);
+    }
+
+    /// Part of finalize(): each node's manifold, each Active node's FLD
+    /// manifolds and each manifold's row scale; and what Manifold requires
+    /// of its node, the wells at it and its Active node.
+    void finalizeManifolds()
+    {
+        manifold_at_.assign(nodes_.size(), -1);
+        group_manifolds_.assign(activeNodes_.size(), {});
+        manifold_scale_.assign(manifolds_.size(), Scalar{1});
+        choke_active_.assign(manifolds_.size(), false);
+        manifold_open_total_.assign(manifolds_.size(), Scalar{0});
+        for (int m = 0; m < numManifolds(); ++m) {
+            const auto& mf = manifolds_[m];
+            if (mf.node <= 0 || mf.node > numNodes() || manifold_at_[mf.node] >= 0) {
+                throw std::invalid_argument("Manifold " + mf.name + " is not at a node of its own");
+            }
+            manifold_at_[mf.node] = m;
+            Scalar target = mf.target;
+            if (mf.active_node >= 0) {
+                const auto& a = activeNodes_[mf.active_node];
+                const auto it = std::find_if(a.manifolds.begin(), a.manifolds.end(),
+                                             [m](const auto& e) { return e.first == m; });
+                if (it == a.manifolds.end()) {
+                    throw std::invalid_argument("FLD manifold " + mf.name
+                                                + " is not counted by its Active node " + a.name);
+                }
+                group_manifolds_[mf.active_node].emplace_back(m, it->second);
+                target = a.target;
+            }
+            manifold_scale_[m] = (target > Scalar{0}) ? target : Scalar{1};
+        }
+        for (int w = 0; w < numWells(); ++w) {
+            if (atManifold(w) && wells_[w].kind == WellKind::Group) {
+                throw std::invalid_argument("Well " + wells_[w].name
+                                            + " is group controlled at a manifold");
+            }
+        }
+        for (const auto& a : activeNodes_) {
+            for (const auto& [w, eff] : a.member_wells) {
+                if (atManifold(w)) {
+                    throw std::invalid_argument("Well " + wells_[w].name
+                                                + " at a manifold is a member of " + a.name
+                                                + ": it counts through the manifold");
+                }
+            }
+        }
+    }
+
+    /// Well \p w is at a manifold's node.
+    bool atManifold(const int w) const
+    {
+        const int node = wells_[w].node;
+        return node > 0 && manifold_at_[node] >= 0;
+    }
+
+    /// Efficiency * guide rate summed over Active node \p k's share: the
+    /// wells that can be on it and its FLD manifolds.
+    Scalar guideRateSum(const int k) const
+    {
+        Scalar sum = 0;
+        for (const auto& [w, eff] : group_members_[k]) {
+            sum += eff * groupGuideRate(w);
+        }
+        for (const auto& [m, eff] : group_manifolds_[k]) {
+            sum += eff * manifolds_[m].guide_rate;
+        }
+        return sum;
+    }
+
+    /// Well \p w's THP column: its node's pressure, or its manifold's THP.
+    int thpIdx(const int w) const
+    {
+        const int node = wells_[w].node;
+        const int m = manifold_at_[node];
+        return m >= 0 ? thetaIdx(m) : pIdx(node);
+    }
+    Scalar wellThp(const int w, const State& x) const { return x[thpIdx(w)]; }
+
+    /// Well \p w's THP in \p result (Result::wellhead_pressure).
+    Scalar wellThp(const int w, const Result<Scalar>& result) const
+    {
+        const auto& p = result.wellhead_pressure.empty() ? result.node_pressure
+                                                         : result.wellhead_pressure;
+        return p[wells_[w].node];
+    }
+
+    /// The phase weights of manifold \p m's target: its Active node's mode
+    /// for a FLD manifold, else its own.
+    std::array<Scalar, NP> manifoldWeights(const int m) const
+    {
+        const auto& mf = manifolds_[m];
+        if (mf.active_node >= 0) {
+            const auto& a = activeNodes_[mf.active_node];
+            return phaseWeights(a.mode, a.resv_coeff);
+        }
+        return phaseWeights(mf.mode, mf.resv_coeff);
+    }
+
+    /// Manifold \p m's production at \p x, measured with \p weights.
+    Scalar manifoldTotal(const int m, const State& x, const std::array<Scalar, NP>& weights) const
+    {
+        Scalar sum = 0;
+        for (const int w : wells_at_[manifolds_[m].node]) {
+            sum += targetEfficiency(w) * projectOnMode(wellPhaseRatesOwn(w, x), weights);
+        }
+        return sum;
+    }
+
+    /// manifoldTotal() at the well rates \p q.
+    Scalar manifoldTotalFromRates(const int m, const std::vector<std::array<Scalar, NP>>& q,
+                                  const std::array<Scalar, NP>& weights) const
+    {
+        Scalar sum = 0;
+        for (const int w : wells_at_[manifolds_[m].node]) {
+            sum += targetEfficiency(w) * projectOnMode(q[w], weights);
+        }
+        return sum;
+    }
+
+    /// Manifold \p m's row: the choke open, theta - p in bar; the choke
+    /// active, s (t - M), relative to its scale as an Active node's row is.
+    /// Continuous across the switch, whichever piece updateControls() picked.
+    Scalar chokeOpenPiece(const int m, const State& x) const
+    {
+        return (x[thetaIdx(m)] - x[pIdx(manifolds_[m].node)]) / unit::barsa;
+    }
+    Scalar chokeTargetPiece(const int m, const State& x) const
+    {
+        const auto& mf = manifolds_[m];
+        const Scalar t = (mf.active_node >= 0) ? mf.guide_rate * x[lambdaIdx(mf.active_node)]
+                                               : mf.target;
+        return kTargetRowScale * (t - manifoldTotal(m, x, manifoldWeights(m))) / manifold_scale_[m];
+    }
+    Scalar manifoldResidualRow(const int m, const State& x) const
+    {
+        return std::min(chokeOpenPiece(m, x), chokeTargetPiece(m, x));
+    }
+
+    /// Whether manifold \p m's production responds to its THP at the
+    /// current controls: some well at it is on its THP row, not capped.
+    /// Where none is, the target piece does not depend on theta, and
+    /// jacobian() takes the open piece's derivatives instead: the step then
+    /// moves theta - p by the row's residual, towards where the wells
+    /// respond (or leaves it where any theta solves the row, as with every
+    /// well capped at a zero target).
+    bool chokeResponds(const int m) const
+    {
+        for (const int w : wells_at_[manifolds_[m].node]) {
+            if (has_thp_branch_[w] && !on_group_[w] && !on_own_[w] && !thp_capped_[w]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Well \p w's rates with its THP at \p p, at the higher of its THP and
+    /// own bounds (or as fixed): what it produces with its manifold's choke
+    /// open, for lambda_sat (clampPiece()).
+    std::array<Scalar, NP> ratesAtThp(const int w, const Scalar p, const State& x) const
+    {
+        const auto& well = wells_[w];
+        if (!hasBhp(w) || !(has_thp_branch_[w] || own_bound_[w].has_value())) {
+            return wellPhaseRatesOwn(w, x);
+        }
+        Scalar bhp = std::numeric_limits<Scalar>::lowest();
+        if (has_thp_branch_[w]) {
+            bhp = operatingPointAtThp(well, p).first;
+        }
+        if (own_bound_[w].has_value()) {
+            bhp = std::max(bhp, own_bound_[w]->bhp);
+        }
+        std::array<Scalar, NP> q{};
+        for (int ph = 0; ph < NP; ++ph) {
+            q[ph] = std::max(well.ipr_a[ph] + well.ipr_b[ph] * bhp, Scalar{0});
+        }
+        return q;
     }
 
     /// Each Active node's row, relative to its target, is scaled by this, so
@@ -1357,7 +1665,9 @@ public:
     /// Active nodes that actually got a lambda unknown -- see finalize().
     int numActiveLambdas() const { return num_lambdas_; }
     int numWells() const override { return static_cast<int>(wells_.size()); }
+    int numManifolds() const { return static_cast<int>(manifolds_.size()); }
     const std::vector<Well>& wells() const { return wells_; }
+    const std::vector<Manifold>& manifolds() const { return manifolds_; }
     const std::vector<ActiveNode>& activeNodes() const { return activeNodes_; }
     Scalar terminalPressure() const { return terminal_pressure_; }
 
@@ -1398,7 +1708,7 @@ public:
                 || !well.ipr_slope_limit.has_value() || well.reopen_candidate) {
                 continue;
             }
-            const Scalar thp = result.node_pressure[well.node];
+            const Scalar thp = wellThp(static_cast<int>(w), result);
             const auto& q = result.well_phase_rates[w];
             const auto limited = slopeLimitedBhp(well, thp, q);
             if (limited.limit == detail::SlopeLimit::Unflattened) {
@@ -1415,11 +1725,14 @@ public:
         return worst;
     }
 
-    int size() const override { return numNodes() + numActiveLambdas() + num_bhp_; }
+    int size() const override
+    {
+        return numNodes() + numActiveLambdas() + num_bhp_ + numManifolds();
+    }
 
     Scalar columnScale(const int i) const override
     {
-        // Node pressures and well bhps (everything but the middle
+        // Node pressures, well bhps and manifold THPs (everything but the
         // numActiveLambdas() entries) are bar-scale. A lambda is dimensionless
         // -- guideRate is rate-valued (GuideRate::get() falls back to raw
         // potentials, in the same units as a rate), so target/sum(guideRate)
@@ -1443,11 +1756,13 @@ public:
                 continue;   // dropped: see finalize()
             }
             const auto& a = activeNodes_[k];
-            Scalar guide_sum = 0;
-            for (const auto& [w, eff] : group_members_[k]) {
-                guide_sum += eff * groupGuideRate(w);
-            }
+            const Scalar guide_sum = guideRateSum(k);
             x[lambdaIdx(k)] = (guide_sum > Scalar{0}) ? a.target / guide_sum : Scalar{0};
+        }
+        for (int m = 0; m < numManifolds(); ++m) {
+            // The choke open, or where the last solve left it.
+            const Scalar p = x[pIdx(manifolds_[m].node)];
+            x[thetaIdx(m)] = std::max(manifolds_[m].start_thp, p);
         }
         for (int w = 0; w < numWells(); ++w) {
             if (wells_[w].kind == WellKind::Thp) {
@@ -1517,6 +1832,9 @@ public:
         for (const auto& [child, eff] : a.active_children) {
             sum += eff * activeNodeTotal(child, x, weights);   // same weights all the way down
         }
+        for (const auto& [m, eff] : a.manifolds) {
+            sum += eff * manifoldTotal(m, x, weights);
+        }
         return sum;
     }
 
@@ -1551,7 +1869,7 @@ public:
                 continue;   // dropped: empty own_wells, nothing to adjust -- see finalize()
             }
             const auto& a = activeNodes_[k];
-            if (continuous_rows_ && well_switching_ && clamp_slope_[k] > Scalar{0}) {
+            if (continuous_rows_ && clamped(k) && clamp_slope_[k] > Scalar{0}) {
                 // The clamp's min/max form at x (clampPiece()), whatever
                 // piece updateControls() picked, lambda_sat as it found it.
                 const Scalar s = clamp_slope_[k];
@@ -1596,6 +1914,11 @@ public:
             }
             r[bhpIdx(w)] = on_group_[w] ? groupWellResidualRow(w, x)
                 : (on_own_[w] ? ownLimitResidualRow(w, x) : thpWellResidualRow(w, x));
+        }
+
+        // Manifold rows (Manifold): min(theta - p, s (t - M)).
+        for (int m = 0; m < numManifolds(); ++m) {
+            r[thetaIdx(m)] = manifoldResidualRow(m, x);
         }
         return r;
     }
@@ -1668,7 +1991,7 @@ public:
         if (thp_capped_[w]) {
             return (bhp - well.bhp_shutin) / unit::barsa;
         }
-        const Scalar thp = x[pIdx(well.node)];
+        const Scalar thp = wellThp(w, x);
         const auto qw = wellPhaseRatesOwn(w, x);
         const Scalar computed
             = well.bhpFromTable(slopeLimitedBhp(well, thp, qw).evaluation.value, thp);
@@ -1770,17 +2093,17 @@ public:
             if (continuous_rows_) {
                 // bhp - b_T(p_node) (setContinuousRows()).
                 J(row, row) += Scalar{1} / bar;
-                J(row, pIdx(well.node)) -= thpBound(w, x[pIdx(well.node)]).dbhp_dp / bar;
+                J(row, thpIdx(w)) -= thpBound(w, wellThp(w, x)).dbhp_dp / bar;
                 continue;
             }
-            const Scalar thp = x[pIdx(well.node)];
+            const Scalar thp = wellThp(w, x);
             const auto qw = wellPhaseRatesOwn(w, x);
             const auto t = tableLookup(well.vfp_table, thp, qw, well.alq, well.ipr_slope_limit,
                                        wellFractions(well, qw));
             const Scalar dtable_dbhp = t.dq[kOil] * well.ipr_b[kOil]
                 + t.dq[kWater] * well.ipr_b[kWater] + t.dq[kGas] * well.ipr_b[kGas];
             J(row, row) += (Scalar{1} - well.wvfpdp_fp * dtable_dbhp) / bar;
-            J(row, pIdx(well.node)) -= well.bhpFromTableDthp(t.dthp) / bar;
+            J(row, thpIdx(w)) -= well.bhpFromTableDthp(t.dthp) / bar;
         }
         // The target rows' scale (kTargetRowScale).
         for (int k = 0; k < numActiveNodes(); ++k) {
@@ -1788,6 +2111,27 @@ public:
                 for (int j = 0; j < size(); ++j) {
                     J(lambdaIdx(k), j) *= kTargetRowScale;
                 }
+            }
+        }
+
+        // Manifold rows, the piece updateControls() picked: (theta - p) / bar
+        // with the choke open, kTargetRowScale (t - M) / scale with it
+        // active (manifold_jac_ holds dM, already scaled) -- or the open
+        // piece's where M does not respond to theta (chokeResponds()).
+        for (int m = 0; m < numManifolds(); ++m) {
+            const int row = thetaIdx(m);
+            const auto& mf = manifolds_[m];
+            if (!choke_active_[m] || !chokeResponds(m)) {
+                J(row, row) += Scalar{1} / bar;
+                J(row, pIdx(mf.node)) -= Scalar{1} / bar;
+                continue;
+            }
+            for (const auto& [col, c] : manifold_jac_[m]) {
+                J(row, col) -= c;
+            }
+            if (mf.active_node >= 0) {
+                J(row, lambdaIdx(mf.active_node))
+                    += kTargetRowScale * mf.guide_rate / manifold_scale_[m];
             }
         }
         return J;
@@ -1819,7 +2163,7 @@ public:
             if (has_thp_branch_[w] && continuous_rows_) {
                 // Capped where thpBound() finds no root below shut-in: the
                 // same test as below, from the bound the rows use.
-                const auto b = thpBound(w, x[pIdx(well.node)]);
+                const auto b = thpBound(w, wellThp(w, x));
                 moved = moved || (b.capped != thp_capped_[w]);
                 thp_capped_[w] = b.capped;
                 if (switchable_[w]) {
@@ -1839,7 +2183,7 @@ public:
                 for (int p = 0; p < NP; ++p) {
                     q[p] = well.ipr_a[p] + well.ipr_b[p] * bhp;
                 }
-                const Scalar thp = x[pIdx(well.node)];
+                const Scalar thp = wellThp(w, x);
                 const bool capped
                     = well.bhpFromTable(slopeLimitedBhp(well, thp, q).evaluation.value, thp)
                     >= well.bhp_shutin;
@@ -1891,18 +2235,41 @@ public:
                 }
             }
         }
-        if (well_switching_) {
-            for (int k = 0; k < numActiveNodes(); ++k) {
-                if (lambda_slot_[k] < 0) {
-                    continue;
+        // Each manifold's piece: the smaller of its two at x, kept within a
+        // tolerance as a well's branch is. Its row is continuous, so this
+        // only selects jacobian()'s piece and is not a move. And a FLD
+        // manifold's production with its choke open, for lambda_sat.
+        for (int m = 0; m < numManifolds(); ++m) {
+            const Scalar open = chokeOpenPiece(m, x);
+            const Scalar target = chokeTargetPiece(m, x);
+            const Scalar tie = Scalar{1.0e-6};
+            choke_active_[m] = choke_active_[m] ? !(open < target - tie) : (target < open - tie);
+            if (manifolds_[m].active_node >= 0) {
+                const int node = manifolds_[m].node;
+                const auto weights = manifoldWeights(m);
+                Scalar sum = 0;
+                for (const int w : wells_at_[node]) {
+                    sum += targetEfficiency(w)
+                        * projectOnMode(ratesAtThp(w, x[pIdx(node)], x), weights);
                 }
-                const GroupPiece piece = clampPiece(k, x);
-                moved = moved || (piece != group_piece_[k]);
-                group_piece_[k] = piece;
+                manifold_open_total_[m] = sum;
             }
+        }
+        for (int k = 0; k < numActiveNodes(); ++k) {
+            if (lambda_slot_[k] < 0 || !clamped(k)) {
+                continue;
+            }
+            const GroupPiece piece = clampPiece(k, x);
+            moved = moved || (piece != group_piece_[k]);
+            group_piece_[k] = piece;
         }
         return moved;
     }
+
+    /// Whether Active node \p k's lambda is clamped (groupPiece()): with
+    /// setWellSwitching(), or with a FLD manifold on its share -- the choke
+    /// open, nothing else on the share would tie lambda to anything.
+    bool clamped(const int k) const { return well_switching_ || !group_manifolds_[k].empty(); }
 
     /// With setWellSwitching(): the fraction of \p dx to just past the first
     /// switch of a switchable well's branch predicted along it -- another
@@ -1951,8 +2318,8 @@ public:
             enum Branch { G, T, O };
             std::array<std::optional<std::pair<Scalar, Scalar>>, 3> bound;
             if (has_thp_branch_[w]) {
-                const Scalar p = x[pIdx(well.node)];
-                const Scalar dp = dx[pIdx(well.node)];
+                const Scalar p = wellThp(w, x);
+                const Scalar dp = dx[thpIdx(w)];
                 const Scalar b_thp = thp_bound_bhp_[w];
                 Scalar db_thp = 0;
                 if (!thp_capped_[w]) {
@@ -2034,6 +2401,17 @@ public:
             }
             lambda_sat = std::max(lambda_sat, projectOnMode(other_bound_q_[w], weights) / g);
         }
+        // A FLD manifold is on the share with its choke active, and reaches
+        // its other bound with the choke open.
+        for (const auto& [m, eff] : group_manifolds_[k]) {
+            any_on_group = any_on_group || choke_active_[m];
+            const Scalar g = manifolds_[m].guide_rate;
+            if (!(g > Scalar{0})) {
+                bounded = false;
+                continue;
+            }
+            lambda_sat = std::max(lambda_sat, manifold_open_total_[m] / g);
+        }
         lambda_sat_[k] = bounded ? lambda_sat : std::numeric_limits<Scalar>::max();
         const Scalar lambda = x[lambdaIdx(k)];
         const Scalar sum = (activeNodeTotal(k, x, weights) - a.target) / ((a.target > Scalar{0}) ? a.target
@@ -2083,6 +2461,15 @@ public:
         for (int i = 1; i <= numNodes(); ++i) { p[i] = x[pIdx(i)]; }
         return p;
     }
+    /// The node pressures, a manifold's node at the manifold's THP.
+    State wellheadPressures(const State& x) const override
+    {
+        auto p = pressures(x);
+        for (int m = 0; m < numManifolds(); ++m) {
+            p[manifolds_[m].node] = x[thetaIdx(m)];
+        }
+        return p;
+    }
     State wellRates(const State& x) const override
     {
         State q(numWells());
@@ -2125,6 +2512,8 @@ private:
     // own_wells is non-empty.
     int lambdaIdx(const int active_node) const { return numNodes() + lambda_slot_[active_node]; }
     int bhpIdx(const int w) const { return bhp_col_[w]; }   // see hasBhp()
+    /// Manifold \p m's THP column, after the bhps.
+    int thetaIdx(const int m) const { return numNodes() + numActiveLambdas() + num_bhp_ + m; }
     /// Well \p w has a bhp unknown: a Thp or Group well, or a switchable
     /// Pinned well (after finalize()).
     bool hasBhp(const int w) const
@@ -2221,9 +2610,28 @@ private:
                 for (const int w : an.own_wells) { addWell(w, targetEfficiency(w)); }
                 for (const auto& [w, eff] : an.member_wells) { addWell(w, eff); }
                 for (const auto& [child, eff] : an.active_children) { add(child, factor * eff); }
+                for (const auto& [m, eff] : an.manifolds) {
+                    for (const int w : wells_at_[manifolds_[m].node]) {
+                        addWell(w, eff * targetEfficiency(w));
+                    }
+                }
             };
             add(k, Scalar{1});
             target_jac_[k].assign(row.begin(), row.end());
+        }
+
+        // Manifold rows' target piece: dM, scaled as chokeTargetPiece().
+        manifold_jac_.assign(manifolds_.size(), {});
+        for (int m = 0; m < numManifolds(); ++m) {
+            const auto weights = manifoldWeights(m);
+            std::map<int, Scalar> row;
+            for (const int w : wells_at_[manifolds_[m].node]) {
+                for (const auto& [col, d] : rate[w]) {
+                    row[col] += kTargetRowScale * targetEfficiency(w) * projectOnMode(d, weights)
+                        / manifold_scale_[m];
+                }
+            }
+            manifold_jac_[m].assign(row.begin(), row.end());
         }
     }
     bool hasTable(const Node& n) const { return n.vfp_table != NoTable; }
@@ -2341,7 +2749,18 @@ private:
     std::vector<std::optional<Scalar>> fixed_pressure_{std::nullopt};   // parallel to nodes_; see setFixedPressure()
     std::vector<Well> wells_;
     std::vector<ActiveNode> activeNodes_;
+    std::vector<Manifold> manifolds_;
     Scalar terminal_pressure_ = 0;
+    // Set by finalize() (finalizeManifolds()): each node's manifold (-1:
+    // none), each Active node's FLD manifolds with their efficiency, each
+    // manifold's row scale (its target, its Active node's for FLD); updated
+    // by updateControls(): each manifold's piece and a FLD manifold's
+    // production with its choke open (lambda_sat).
+    std::vector<int> manifold_at_;
+    std::vector<std::vector<std::pair<int, Scalar>>> group_manifolds_;
+    std::vector<Scalar> manifold_scale_;
+    std::vector<bool> choke_active_;
+    std::vector<Scalar> manifold_open_total_;
 
     // Set by finalize(): lambda_slot_[k] is k's position in the lambda block
     // of the state vector, or -1 if k has no lambda unknown at all (empty
@@ -2364,6 +2783,7 @@ private:
     int num_bhp_ = 0;
     std::vector<std::vector<std::pair<int, std::array<Scalar, NP>>>> node_flow_jac_;
     std::vector<std::vector<std::pair<int, Scalar>>> target_jac_;
+    std::vector<std::vector<std::pair<int, Scalar>>> manifold_jac_;
     bool analytic_jacobian_ = false;
 };
 

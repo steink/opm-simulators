@@ -65,11 +65,16 @@ struct Result
     /// Every well's phase rates and bhp at the solution.
     std::vector<std::array<Scalar, 3>> well_phase_rates;
     std::vector<Scalar> well_bhp;
+    /// The THP of the wells at each node, terminal included: the node's
+    /// pressure, or the common THP of a subsea manifold at the node
+    /// (SystemBase::wellheadPressures()).
+    std::vector<Scalar> wellhead_pressure;
     /// A solve that did not converge: its best iterate, the one with the
     /// smallest max norm of the scaled residual over the whole solve, the
     /// start included -- never worse than the start by that measure.
     Scalar best_residual = 0.0;
     std::vector<Scalar> best_node_pressure;
+    std::vector<Scalar> best_wellhead_pressure;
     std::vector<Scalar> best_well_rate;
     std::vector<std::array<Scalar, 3>> best_well_phase_rates;
     std::vector<Scalar> best_well_bhp;
@@ -153,6 +158,9 @@ public:
     virtual bool continuousResidual() const { return false; }
 
     virtual State pressures(const State& x) const = 0;
+    /// The THP of the wells at each node (Result::wellhead_pressure): by
+    /// default the node pressures.
+    virtual State wellheadPressures(const State& x) const { return pressures(x); }
     virtual State wellRates(const State& x) const = 0;
     /// Each well's phase rates and bhp.
     virtual std::vector<std::array<Scalar, 3>> wellPhaseRates(const State& x) const = 0;
@@ -251,9 +259,11 @@ solve(Sys& system,
     // An unconverged result: where it stopped, and its best iterate.
     auto unconverged = [&](const auto& x_end) {
         last.node_pressure = system.pressures(x_end);
+        last.wellhead_pressure = system.wellheadPressures(x_end);
         last.well_rate = system.wellRates(x_end);
         last.best_residual = best_worst;
         last.best_node_pressure = system.pressures(best_x);
+        last.best_wellhead_pressure = system.wellheadPressures(best_x);
         last.best_well_rate = system.wellRates(best_x);
         last.best_well_phase_rates = system.wellPhaseRates(best_x);
         last.best_well_bhp = system.wellBhps(best_x);
@@ -294,6 +304,7 @@ solve(Sys& system,
                                 false, {}, switches};
             done.well_phase_rates = system.wellPhaseRates(x);
             done.well_bhp = system.wellBhps(x);
+            done.wellhead_pressure = system.wellheadPressures(x);
             return done;
         }
         last = {false, it, {}, {}, worst, controls_moved, joined(), switches};
