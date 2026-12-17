@@ -58,6 +58,8 @@ struct GroupTreeWellData
     int vfp_table = NoTable;
     Scalar alq = 0;
     Scalar vfp_dp = 0;   // see GroupTreeWellModel::vfp_dp
+    Scalar wvfpdp_dp = 0;   // see GroupTreeWellModel::wvfpdp_dp
+    Scalar wvfpdp_fp = 1;
     std::array<Scalar, NP> ipr_a{};
     std::array<Scalar, NP> ipr_b{};
 
@@ -109,10 +111,10 @@ struct GroupTreeWellData
 /// The model of one producer that the group-tree network solve uses, frozen
 /// for a solve: its IPR (q_p = ipr_a[p] + ipr_b[p] * bhp, production
 /// positive, [oil, water, gas]), its tubing curve (table, ALQ, lookup
-/// fractions, slope limit, datum correction) and its own limits. What needs
-/// no tables is here; the lookups, the operating point at a THP and the THP
-/// bound are GroupTreeWellCurves's. GroupTreeSystem::Well adds the well's role
-/// in the solve (node, kind, Active node, guide rate, ...).
+/// fractions, slope limit, datum correction, WVFPDP) and its own limits. What
+/// needs no tables is here; the lookups, the operating point at a THP and the
+/// THP bound are GroupTreeWellCurves's. GroupTreeSystem::Well adds the well's
+/// role in the solve (node, kind, Active node, guide rate, ...).
 template<class Scalar>
 struct GroupTreeWellModel
 {
@@ -147,6 +149,13 @@ struct GroupTreeWellModel
     // well's bhp is the table's value minus this (as in the well's own
     // solve and NetworkProductionSystem). Where the well has a THP row.
     Scalar vfp_dp = 0;
+    // The well's WVFPDP (Well::getWVFPDP()), its adjustment and loss scaling
+    // factor: with T the table's bhp at THP thp, the well's bhp is
+    // T + wvfpdp_dp + (wvfpdp_fp - 1) * (T - thp) - vfp_dp, as in the well's
+    // own solve (WellBhpThpCalculator::calculateBhpFromThp()) --
+    // bhpFromTable(). Where the well has a THP row.
+    Scalar wvfpdp_dp = 0;
+    Scalar wvfpdp_fp = 1;
     std::array<Scalar, NP> ipr_a{};
     std::array<Scalar, NP> ipr_b{};   // q_p = ipr_a[p] + ipr_b[p] * bhp
 
@@ -189,6 +198,20 @@ struct GroupTreeWellModel
     // share, THP and its own limits inside the solve (per_well_switching.md,
     // GroupTreeSystem::setWellSwitching()), set by setSwitchingData().
     std::optional<IndividualLimits> own_limits;
+
+    /// The well's bhp from its table's bhp \p table at THP \p thp: the datum
+    /// correction and WVFPDP (see wvfpdp_dp). Its derivatives:
+    /// d/d(table) = wvfpdp_fp, d/dthp = 1 - wvfpdp_fp (bhpFromTableDthp()).
+    Scalar bhpFromTable(const Scalar table, const Scalar thp) const
+    {
+        return table + wvfpdp_dp + (wvfpdp_fp - 1) * (table - thp) - vfp_dp;
+    }
+
+    /// d(bhpFromTable())/dthp, with the table's own d/dthp \p table_dthp.
+    Scalar bhpFromTableDthp(const Scalar table_dthp) const
+    {
+        return wvfpdp_fp * table_dthp + (1 - wvfpdp_fp);
+    }
 
     /// The rates on the IPR at \p bhp.
     std::array<Scalar, NP> ratesAt(const Scalar bhp) const
@@ -312,6 +335,8 @@ public:
         m.vfp_table = wd.vfp_table;
         m.alq = wd.alq;
         m.vfp_dp = wd.vfp_dp;
+        m.wvfpdp_dp = wd.wvfpdp_dp;
+        m.wvfpdp_fp = wd.wvfpdp_fp;
         m.ipr_a = trial ? wd.trial_ipr_a : wd.ipr_a;
         m.ipr_b = trial ? wd.trial_ipr_b : wd.ipr_b;
         m.explicit_fractions = wd.explicit_fractions;
@@ -370,6 +395,8 @@ public:
     /// same sense, with a margin. Along the IPR, FLO = flo(ipr_a + ipr_b*bhp),
     /// and flo() is a selection/sum of the phase rates, so d(FLO)/d(bhp) is
     /// just flo(ipr_b) -- negative for a producer, hence a negative limit.
+    /// The limit is on the table's curve, which WVFPDP scales by wvfpdp_fp
+    /// in the well's bhp (Model::bhpFromTable()): divided by that factor.
     ///
     /// The margin is relative rather than an absolute pressure-per-rate
     /// epsilon: a curve exactly parallel to the IPR admits no unique crossing
@@ -389,7 +416,8 @@ public:
             return std::nullopt;
         }
         constexpr Scalar margin = Scalar{0.95};
-        return margin / dflo_dbhp;
+        const Scalar fp = (well.wvfpdp_fp > Scalar{0}) ? well.wvfpdp_fp : Scalar{1};
+        return margin / (fp * dflo_dbhp);
     }
 
     /// Explicit WFR/GFR handed to the VFP lookup, and whether they apply
@@ -494,7 +522,8 @@ public:
     std::pair<Scalar, std::array<Scalar, NP>> operatingPointAtThp(const Model& well, const Scalar p) const
     {
         const auto row = [&](const Scalar bhp) {
-            return bhp - (slopeLimitedBhp(well, p, well.ratesAt(bhp)).evaluation.value - well.vfp_dp);
+            const auto t = slopeLimitedBhp(well, p, well.ratesAt(bhp));
+            return bhp - well.bhpFromTable(t.evaluation.value, p);
         };
         Scalar hi = well.bhp_shutin - Scalar{1e-3} * unit::barsa;
         if (row(hi) <= Scalar{0}) {
@@ -534,8 +563,8 @@ public:
     };
     ThpBound thpBound(const Model& well, const Scalar p, const std::optional<Scalar> start = std::nullopt) const
     {
-        // The row bhp - (T~(p, q(bhp)) - dp_vfp), which rises with bhp on the
-        // slope-limited curve, its slope and its derivative in p.
+        // The row bhp - bhpFromTable(T~(p, q(bhp)), p), which rises with bhp on
+        // the slope-limited curve, its slope and its derivative in p.
         struct Point { Scalar row; Scalar slope; Scalar dp; };
         const auto at = [&](const Scalar bhp) {
             const auto q = well.ratesAt(bhp);
@@ -543,7 +572,9 @@ public:
                                        wellFractions(well));
             const Scalar dtable_dbhp = t.dq[kOil] * well.ipr_b[kOil]
                 + t.dq[kWater] * well.ipr_b[kWater] + t.dq[kGas] * well.ipr_b[kGas];
-            return Point{bhp - (t.value - well.vfp_dp), Scalar{1} - dtable_dbhp, -t.dthp};
+            return Point{bhp - well.bhpFromTable(t.value, p),
+                         Scalar{1} - well.wvfpdp_fp * dtable_dbhp,
+                         -well.bhpFromTableDthp(t.dthp)};
         };
         ThpBound out;
         Scalar hi = well.bhp_shutin - Scalar{1e-3} * unit::barsa;

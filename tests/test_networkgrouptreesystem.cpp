@@ -30,6 +30,7 @@
 #include <opm/input/eclipse/Deck/Deck.hpp>
 #include <opm/input/eclipse/Parser/Parser.hpp>
 #include <opm/input/eclipse/Schedule/VFPProdTable.hpp>
+#include <opm/input/eclipse/Schedule/Well/WVFPDP.hpp>
 #include <opm/input/eclipse/Units/UnitSystem.hpp>
 #include <opm/input/eclipse/Units/Units.hpp>
 
@@ -68,6 +69,25 @@ VFPPROD
   2  1  1  1    32.0   35.0   40.0   50.0 /
   2  2  1  1    33.0   36.0   41.0   51.0 /
   2  3  1  1    34.0   37.0   42.0   52.0 /
+)";
+
+// Table 3 with twice its THP dependence (d(bhp)/d(thp) 2, not 1), as table 4:
+// for the WVFPDP tests, since WVFPDP's own d/dthp, fp * dT/dthp + 1 - fp, is
+// 1 whatever fp is where dT/dthp is 1.
+const std::string kVfpProdSteepThp = R"(
+VFPPROD
+     4     250.00      LIQ        WCT         GOR         THP        GRAT      METRIC   BHP      /
+       20.0       100.0    1000.0     2000.0 /
+      10.00      30.00 /
+      0.000      0.5      1.0 /
+       100.0 /
+        0.0 /
+  1  1  1  1    12.0   15.0   20.0   30.0 /
+  1  2  1  1    13.0   16.0   21.0   31.0 /
+  1  3  1  1    14.0   17.0   22.0   32.0 /
+  2  1  1  1    52.0   55.0   60.0   70.0 /
+  2  2  1  1    53.0   56.0   61.0   71.0 /
+  2  3  1  1    54.0   57.0   62.0   72.0 /
 )";
 
 const NetworkSolve::Parameters<double> kParams{1e-7, 50};
@@ -132,6 +152,23 @@ struct Fixture
     }
     const Opm::Deck deck;
     const VFPProdTable table;
+    VFPProdProperties<double> props;
+};
+
+// Fixture's table 3, and table 4 (kVfpProdSteepThp) for the wells.
+struct SteepThpFixture
+{
+    SteepThpFixture()
+        : deck(Opm::Parser{}.parseString(kVfpProd + kVfpProdSteepThp))
+        , table(deck["VFPPROD"][0], /*gaslift_opt_active=*/false, UnitSystem{})
+        , steep(deck["VFPPROD"][1], /*gaslift_opt_active=*/false, UnitSystem{})
+    {
+        props.addTable(table);
+        props.addTable(steep);
+    }
+    const Opm::Deck deck;
+    const VFPProdTable table;
+    const VFPProdTable steep;
     VFPProdProperties<double> props;
 };
 
@@ -358,6 +395,64 @@ BOOST_FIXTURE_TEST_CASE(thp_well_applies_the_datum_depth_correction, Fixture)
     const auto& q = result.well_phase_rates[0];
     const double table = props.bhp(3, -q[1], -q[0], -q[2], result.node_pressure[1], 0.0, 0.0, 0.0, false);
     BOOST_CHECK_CLOSE(result.well_bhp[0], table - w.vfp_dp, 1e-6);
+}
+
+// WVFPDP: the well's bhp at a THP is the table's T plus its adjustment and
+// (fp - 1) * (T - thp), less vfp_dp, as in the well's own solve
+// (WellBhpThpCalculator::calculateBhpFromThp(), WVFPDP::getPressureLoss()).
+// The Thp row and its analytic Jacobian use it, and so does the operating
+// point at a node pressure; the slope limit, on the table's curve, is divided
+// by fp.
+BOOST_FIXTURE_TEST_CASE(thp_well_applies_wvfpdp, SteepThpFixture)
+{
+    const auto wvfpdp_deck = Opm::Parser{}.parseString("WVFPDP\n 'W1' 3.0 1.3 /\n/\n");
+    WVFPDP wvfpdp;
+    wvfpdp.update(wvfpdp_deck["WVFPDP"].back().getRecord(0));
+
+    GroupTreeSystem<double> sys(props);
+    sys.addNode(Node{"N1", /*parent=*/0, /*vfp_table=*/3, /*efficiency=*/1.0});
+    sys.setTerminalPressure(10.0 * unit::barsa);
+
+    GroupTreeSystem<double>::Well w;
+    w.name = "W1";
+    w.node = 1;
+    w.kind = GroupTreeSystem<double>::WellKind::Thp;
+    w.vfp_table = 4;
+    w.vfp_dp = 2.0 * unit::barsa;
+    w.wvfpdp_dp = wvfpdp.getPressureAdjustment();
+    w.wvfpdp_fp = wvfpdp.getPLossScalingFactor();
+    BOOST_CHECK_CLOSE(w.wvfpdp_dp, 3.0 * unit::barsa, 1e-12);
+    BOOST_CHECK_CLOSE(w.wvfpdp_fp, 1.3, 1e-12);
+    const double q_pivot = 500.0 * unit::cubic(unit::meter) / unit::day;
+    w.ipr_b[0] = -q_pivot / (50.0 * unit::barsa);
+    w.ipr_a[0] = q_pivot - w.ipr_b[0] * (15.0 * unit::barsa);
+
+    auto plain = w;
+    plain.wvfpdp_dp = 0.0;
+    plain.wvfpdp_fp = 1.0;
+    const auto limit = sys.iprSlopeLimit(w);
+    const auto plain_limit = sys.iprSlopeLimit(plain);
+    BOOST_REQUIRE(limit.has_value() && plain_limit.has_value());
+    BOOST_CHECK_CLOSE(*limit, *plain_limit / 1.3, 1e-10);
+    w.ipr_slope_limit = limit;
+    sys.addWell(w);
+
+    const std::vector<double> guess{15.0 * unit::barsa};
+    sys.finalize();
+    const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+    checkAnalyticJacobian(sys, guess, result);
+    BOOST_REQUIRE(result.converged);
+
+    const double thp = result.node_pressure[1];
+    const auto& q = result.well_phase_rates[0];
+    const double table = props.bhp(4, -q[1], -q[0], -q[2], thp, 0.0, 0.0, 0.0, false);
+    BOOST_CHECK_CLOSE(result.well_bhp[0],
+                      table - w.vfp_dp + wvfpdp.getPressureLoss(table, thp), 1e-6);
+
+    const auto cap = sys.capacityAtNodePressure(0, thp);
+    BOOST_REQUIRE(cap.has_value());
+    BOOST_CHECK(cap->on_real_curve);
+    BOOST_CHECK_CLOSE(cap->bhp, result.well_bhp[0], 1e-6);
 }
 
 // A fixed-pressure node below the root (another root of the network that also
@@ -1512,6 +1607,42 @@ BOOST_FIXTURE_TEST_CASE(continuous_rows_solve_the_switching_cases_alike, Fixture
             }
         }
     }
+}
+
+// With continuous rows, a WVFPDP well's THP bound b_T(p) and its derivative
+// in the node pressure (GroupTreeWellCurves::thpBound()) include its
+// adjustment: B, over its THP capacity at its group share, sits on that bound,
+// and the analytic Jacobian matches the differenced one.
+BOOST_FIXTURE_TEST_CASE(continuous_rows_with_wvfpdp, SteepThpFixture)
+{
+    using Sys = SwitchingCase::Sys;
+    SwitchingCase c(props, 900.0);
+    c.groupWell("A", 500.0, 100.0, 100.0);
+    auto b = c.well("B", Sys::WellKind::Group, 20.0, 40.0);
+    b.vfp_table = 4;
+    b.active_node = c.node;
+    b.guide_rate = 500.0 * SwitchingCase::m3d;
+    b.vfp_dp = 2.0 * unit::barsa;
+    b.wvfpdp_dp = 3.0 * unit::barsa;
+    b.wvfpdp_fp = 1.3;
+    const int ib = c.sys.addWell(b);
+    c.sys.activeNode(c.node).own_wells.push_back(ib);
+    c.sys.setWellSwitching(true);
+    c.sys.setContinuousRows(true);
+    c.sys.finalize();
+
+    const std::vector<double> guess{20.0 * unit::barsa};
+    auto sys = c.sys;
+    const auto result = NetworkSolve::solve(sys, guess, kParams, FullStep{});
+    BOOST_REQUIRE(result.converged);
+    BOOST_CHECK_EQUAL(sys.controlLetter(ib), 'T');
+    checkAnalyticJacobian(sys, guess, result);
+
+    const double thp = result.node_pressure[1];
+    const auto& q = result.well_phase_rates[ib];
+    const double table = props.bhp(4, -q[1], -q[0], -q[2], thp, 0.0, 0.0, 0.0, false);
+    BOOST_CHECK_CLOSE(result.well_bhp[ib],
+                      table + 3.0 * unit::barsa + 0.3 * (table - thp) - 2.0 * unit::barsa, 1e-6);
 }
 
 // Coverage for member_wells holding a Pinned well, not just a Thp one -- every

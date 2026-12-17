@@ -1670,7 +1670,8 @@ public:
         }
         const Scalar thp = x[pIdx(well.node)];
         const auto qw = wellPhaseRatesOwn(w, x);
-        const Scalar computed = slopeLimitedBhp(well, thp, qw).evaluation.value - well.vfp_dp;
+        const Scalar computed
+            = well.bhpFromTable(slopeLimitedBhp(well, thp, qw).evaluation.value, thp);
         return (bhp - computed) / unit::barsa;
     }
 
@@ -1778,8 +1779,8 @@ public:
                                        wellFractions(well, qw));
             const Scalar dtable_dbhp = t.dq[kOil] * well.ipr_b[kOil]
                 + t.dq[kWater] * well.ipr_b[kWater] + t.dq[kGas] * well.ipr_b[kGas];
-            J(row, row) += (Scalar{1} - dtable_dbhp) / bar;
-            J(row, pIdx(well.node)) -= t.dthp / bar;
+            J(row, row) += (Scalar{1} - well.wvfpdp_fp * dtable_dbhp) / bar;
+            J(row, pIdx(well.node)) -= well.bhpFromTableDthp(t.dthp) / bar;
         }
         // The target rows' scale (kTargetRowScale).
         for (int k = 0; k < numActiveNodes(); ++k) {
@@ -1839,7 +1840,8 @@ public:
                     q[p] = well.ipr_a[p] + well.ipr_b[p] * bhp;
                 }
                 const Scalar thp = x[pIdx(well.node)];
-                const bool capped = slopeLimitedBhp(well, thp, q).evaluation.value - well.vfp_dp
+                const bool capped
+                    = well.bhpFromTable(slopeLimitedBhp(well, thp, q).evaluation.value, thp)
                     >= well.bhp_shutin;
                 moved = moved || (capped != thp_capped_[w]);
                 thp_capped_[w] = capped;
@@ -1954,15 +1956,16 @@ public:
                 const Scalar b_thp = thp_bound_bhp_[w];
                 Scalar db_thp = 0;
                 if (!thp_capped_[w]) {
-                    // The THP row bhp - T(p, q(bhp)) + dp_vfp at its root: dbhp/dp.
+                    // The THP row bhp - bhpFromTable(T(p, q(bhp)), p) at its root: dbhp/dp.
                     const auto q = ratesAt(well, b_thp);
                     const auto t = tableLookup(well.vfp_table, p, q, well.alq, well.ipr_slope_limit,
                                                wellFractions(well, q));
                     const Scalar drow_dbhp = Scalar{1}
-                        - (t.dq[kOil] * well.ipr_b[kOil] + t.dq[kWater] * well.ipr_b[kWater]
-                           + t.dq[kGas] * well.ipr_b[kGas]);
+                        - well.wvfpdp_fp
+                            * (t.dq[kOil] * well.ipr_b[kOil] + t.dq[kWater] * well.ipr_b[kWater]
+                               + t.dq[kGas] * well.ipr_b[kGas]);
                     if (drow_dbhp > Scalar{0}) {
-                        db_thp = t.dthp / drow_dbhp * dp;
+                        db_thp = well.bhpFromTableDthp(t.dthp) / drow_dbhp * dp;
                     }
                     consider(b_thp - well.bhp_shutin, db_thp);
                 } else {
@@ -1971,7 +1974,8 @@ public:
                     const auto q = ratesAt(well, well.bhp_shutin - Scalar{1.0e-3} * unit::barsa);
                     const auto t = tableLookup(well.vfp_table, p, q, well.alq, well.ipr_slope_limit,
                                                wellFractions(well, q));
-                    consider(t.value - well.vfp_dp - well.bhp_shutin, t.dthp * dp);
+                    consider(well.bhpFromTable(t.value, p) - well.bhp_shutin,
+                             well.bhpFromTableDthp(t.dthp) * dp);
                 }
                 bound[T] = std::make_pair(b_thp, db_thp);
             }

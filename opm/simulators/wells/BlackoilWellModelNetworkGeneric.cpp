@@ -31,6 +31,7 @@
 #include <opm/input/eclipse/Schedule/Group/Group.hpp>
 #include <opm/input/eclipse/Schedule/Group/GuideRate.hpp>
 #include <opm/input/eclipse/Schedule/Network/Balance.hpp>
+#include <opm/input/eclipse/Schedule/Well/WVFPDP.hpp>
 
 #include <opm/simulators/wells/BlackoilWellModelGeneric.hpp>
 #include <opm/simulators/wells/GroupStateHelper.hpp>
@@ -341,8 +342,9 @@ gatherWellNetworkDataForGroupTree(const int reportStepIdx) const
     // ipr, three trial ipr_a, three trial ipr_b, tubing-table datum correction,
     // bhp the trial ipr was taken at, phase shares (set, three shares), three
     // reference rates, explicit WFR and GFR, current bhp, explicit lookup
-    // (0 none, 1 below the first FLO value, 2 everywhere), ALQ.
-    constexpr int kEntries = 32;
+    // (0 none, 1 below the first FLO value, 2 everywhere), ALQ, WVFPDP
+    // adjustment and loss scaling factor.
+    constexpr int kEntries = 34;
     std::vector<Scalar> shared(candidates.size() * kEntries, Scalar{0});
     for (std::size_t i = 0; i < candidates.size(); ++i) {
         const auto it = local.find(candidates[i].name);
@@ -385,6 +387,10 @@ gatherWellNetworkDataForGroupTree(const int reportStepIdx) const
         }
         // The ALQ its own tubing lookups use (the deck's, or gas lift's).
         e[31] = it->second->getALQ(well_model_.wellState());
+        // Its WVFPDP, which its own bhp at a THP includes.
+        const auto& wvfpdp = it->second->wellEcl().getWVFPDP();
+        e[32] = wvfpdp.getPressureAdjustment();
+        e[33] = wvfpdp.getPLossScalingFactor();
         // Individual + THP is the only case this ever matters for (see
         // extractFlatNetworkInput()'s own doc comment on networkThpWells);
         // harmless to compute unconditionally for every well.
@@ -508,6 +514,8 @@ gatherWellNetworkDataForGroupTree(const int reportStepIdx) const
         data.vfp_table = candidates[i].vfp_table;
         data.vfp_dp = e[18];
         data.alq = e[31];
+        data.wvfpdp_dp = e[32];
+        data.wvfpdp_fp = e[33];
         for (int ph = 0; ph < Sys::NP; ++ph) {
             data.ipr_a[ph] = e[2 + ph];
             data.ipr_b[ph] = e[5 + ph];
