@@ -233,8 +233,10 @@ update(const bool mandatory_network_balance,
     if (this->shouldBalance(episodeIdx) || mandatory_network_balance) {
         OPM_TIMEBLOCK(BalanceNetwork);
         const double dt = well_model_.simulator().timeStepSize();
-        // Calculate common THP for subsea manifold well group (item 3 of NODEPROP set to YES)
+        // Calculate common THP for subsea manifold well group (item 3 of NODEPROP set to YES).
+        // Not where the group-tree solve owns production: it solves for that THP itself.
         const bool well_group_thp_updated = production_in_scope
+            && !well_model_.groupTreeModeActive(episodeIdx)
             && computeWellGroupThp(dt, deferred_logger);
         const int max_number_of_sub_iterations =
             well_model_.param().network_max_sub_iterations_;

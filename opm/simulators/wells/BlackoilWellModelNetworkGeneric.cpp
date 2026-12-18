@@ -543,6 +543,28 @@ gatherWellNetworkDataForGroupTree(const int reportStepIdx) const
 }
 
 template<typename Scalar, typename IndexTraits>
+std::unordered_set<std::string>
+BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::
+manifoldGroups(const int reportStepIdx) const
+{
+    const auto& schedule = well_model_.schedule();
+    std::unordered_set<std::string> out;
+    for (const auto& network : details::activeNetworks(schedule, reportStepIdx)) {
+        if (network.domain != details::NetworkDomain::Production) {
+            continue;
+        }
+        const auto& net = network.network.get();
+        for (const auto& name : net.node_names()) {
+            if (net.node(name).as_choke() && schedule.hasGroup(name, reportStepIdx)
+                && schedule.getGroup(name, reportStepIdx).wellgroup()) {
+                out.insert(name);
+            }
+        }
+    }
+    return out;
+}
+
+template<typename Scalar, typename IndexTraits>
 std::optional<typename BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::GroupTreeSolve>
 BlackoilWellModelNetworkGeneric<Scalar, IndexTraits>::
 solveGroupTree(const Network::ExtNetwork& network,
@@ -591,11 +613,13 @@ solveGroupTree(const Network::ExtNetwork& network,
     system.setAnalyticJacobian(analytic_jacobian_);
 
     // Nodes, parents before children -- same walk as
-    // newtonProductionNodePressures(), minus autochoke (GroupTreeSystem has
-    // no choke-target mechanism) and satellite-production network nodes
+    // newtonProductionNodePressures(), minus a choke on a node that is not a
+    // well group (GroupTreeSystem models only the subsea manifold) and
+    // satellite-production network nodes
     // (GroupTreeSystem has no setNodeSource() equivalent; a satellite that
     // is not itself a network node is handled separately, as a group-tree
     // leaf -- see this function's own doc comment).
+    const auto manifolds = manifoldGroups(reportStepIdx);
     std::map<std::string, int> index;
     std::vector<std::string> order{root.name()};
     // Node 0 is already the terminal -- GroupTreeSystem's own nodes_ starts
@@ -615,9 +639,9 @@ solveGroupTree(const Network::ExtNetwork& network,
             index[child] = static_cast<int>(order.size());
             order.push_back(child);
             const auto& child_node = network.node(child);
-            if (child_node.as_choke()) {
-                return giveUp(fmt::format("{} is an autochoke node (not supported by the "
-                                          "group-tree solver)", child));
+            if (child_node.as_choke() && manifolds.count(child) == 0) {
+                return giveUp(fmt::format("{} is an autochoke node that is not a well group (not "
+                                          "supported by the group-tree solver)", child));
             }
             // A network node need not be a group (BRANPROP/NODEPROP junctions);
             // only a group can carry satellite rates.
@@ -648,8 +672,13 @@ solveGroupTree(const Network::ExtNetwork& network,
     // belonging to a different root's subtree cannot leak into this one's
     // well-data lookup below.
     std::unordered_set<std::string> networkThpWells;
-    const auto wellNetworkData = gatherWellNetworkDataForGroupTree(reportStepIdx);
-    for (const auto& [name, data] : wellNetworkData) {
+    auto wellNetworkData = gatherWellNetworkDataForGroupTree(reportStepIdx);
+    for (auto& [name, data] : wellNetworkData) {
+        // A manifold's wells are on its common THP, which the network sets.
+        if (schedule.hasWell(name, reportStepIdx)
+            && manifolds.count(schedule.getWell(name, reportStepIdx).groupName()) > 0) {
+            data.network_thp = true;
+        }
         if (data.network_thp) {
             networkThpWells.insert(name);
         }
@@ -734,6 +763,12 @@ solveGroupTree(const Network::ExtNetwork& network,
     }
 
     system.populateFromFlatNetwork(flat, resolved);
+    // Each manifold's common THP starts where the last solve left it.
+    for (int m = 0; m < system.numManifolds(); ++m) {
+        if (const auto thp = groupTreeManifoldThp(system.manifolds()[m].name)) {
+            system.setManifoldStartThp(m, *thp);
+        }
+    }
 
     // Reopen candidates: stopped wells under this root with a usable trial IPR.
     // A stopped well is never in the balanced tree, so it is added here, at its
@@ -755,6 +790,14 @@ solveGroupTree(const Network::ExtNetwork& network,
             wd.node = node_it->second;
             Scalar efficiency = well.getEfficiencyFactor()
                 * well_model_.wellState().getGlobalEfficiencyScalingFactor(name);
+            // At a manifold it counts through the manifold's production.
+            const auto& mfs = system.manifolds();
+            if (std::any_of(mfs.begin(), mfs.end(),
+                            [&wd](const auto& m) { return m.node == wd.node; })) {
+                system.addReopenCandidate(name, wd, std::nullopt, efficiency);
+                ++num_candidates;
+                continue;
+            }
             std::optional<int> active_node;
             std::string group = well.groupName();
             while (true) {
@@ -1120,6 +1163,7 @@ groupTreeBalancerLimit(const std::string& name,
     }
     out.mode = bound.mode;
     out.capped = bound.capped;
+    out.bound_rates = bound.q;
     out.value = (bound.mode == CMode::THP || bound.mode == CMode::BHP)
         ? bound.q[Model::kOil] + bound.q[Model::kWater] + bound.q[Model::kGas]
         : Model::projectOnMode(bound.q, Model::phaseWeights(bound.mode, resv_coeff));
@@ -1358,6 +1402,11 @@ groupTreeProductionSolution(const Network::ExtNetwork& network,
     GroupTreeProductionSolution out;
     for (std::size_t n = 0; n < solved->order.size(); ++n) {
         out.node_pressures[solved->order[n]] = solved->result.node_pressure[n];
+    }
+    for (const auto& m : solved->system.manifolds()) {
+        if (static_cast<std::size_t>(m.node) < solved->result.wellhead_pressure.size()) {
+            out.manifold_thps[m.name] = solved->result.wellhead_pressure[m.node];
+        }
     }
     // An unconverged solve's best iterate places the nodes, but allocates
     // nothing: the wells keep the balancer's targets.
@@ -1615,6 +1664,7 @@ updatePressures(const int reportStepIdx,
 
     this->syncProductionDomainState_();
     const auto previous_node_pressures = this->domain_node_pressures_;
+    const auto previous_manifold_thps = this->group_tree_manifold_thp_;
 
     // Production nodes placed by the group-tree solve: handed to the wells
     // undamped (see below).
@@ -1627,6 +1677,9 @@ updatePressures(const int reportStepIdx,
         if (network.domain == details::NetworkDomain::Production) {
             this->group_tree_allocations_.clear();
             this->group_tree_well_controls_.clear();
+            // A manifold of a tree the group-tree solve declines has its
+            // choke open: its wells' THP limit is its node's pressure.
+            this->group_tree_manifold_thp_.clear();
             this->last_group_tree_update_ = {};
             this->last_group_tree_update_.all_converged
                 = this->group_tree_solver_ && this->balanced_group_tree_.has_value();
@@ -1663,6 +1716,9 @@ updatePressures(const int reportStepIdx,
                     update.consistent = update.consistent && solved->consistent;
                     for (const auto& [name, rates] : solved->well_rates) {
                         update.well_rates[name] = rates;
+                    }
+                    for (const auto& [name, thp] : solved->manifold_thps) {
+                        this->group_tree_manifold_thp_[name] = thp;
                     }
                 }
             }
@@ -1758,6 +1814,19 @@ updatePressures(const int reportStepIdx,
             }
         }
     }
+    // A manifold's common THP is its wells' THP limit: its change counts as
+    // a node pressure's (from the node's pressure where it had none).
+    for (const auto& [name, thp] : this->group_tree_manifold_thp_) {
+        const auto prev = previous_manifold_thps.find(name);
+        const auto& prev_pressures
+            = previous_node_pressures[details::domainIndex(details::NetworkDomain::Production)];
+        const auto prev_node = prev_pressures.find(name);
+        if (prev != previous_manifold_thps.end()) {
+            network_imbalance = std::max(network_imbalance, std::abs(thp - prev->second));
+        } else if (prev_node != prev_pressures.end()) {
+            network_imbalance = std::max(network_imbalance, std::abs(thp - prev_node->second));
+        }
+    }
     this->syncLegacyProductionState_();
 
     for (auto& well : well_model_.genericWells()) {
@@ -1782,8 +1851,10 @@ updatePressures(const int reportStepIdx,
                 // set the dynamic THP constraint of the well accordingly.
                 if (well->isProducer()) {
                     // For producers the leaf-node pressure is the group wellhead THP;
-                    // apply it directly as a dynamic THP constraint.
-                    this->imposeWellThpLimit(*well, it->second);
+                    // apply it directly as a dynamic THP constraint. At a subsea
+                    // manifold: its common THP, upstream of its choke.
+                    this->imposeWellThpLimit(*well,
+                                             this->wellThpLimitAtNode(it->first, it->second));
                     SingleWellState<Scalar, IndexTraits>& ws = well_model_.wellState()[well->indexOfWell()];
                     const bool thp_is_limit = ws.production_cmode == Well::ProducerCMode::THP;
                     // TODO: not sure why the thp is NOT updated properly elsewhere
@@ -1940,7 +2011,7 @@ initializeWell(WellInterfaceGeneric<Scalar,IndexTraits>& well)
             && this->invalidNodes(*domain).count(it->first) == 0) {
             // Carry the converged production-network pressure into the next
             // report step as the producer's starting THP constraint.
-            this->imposeWellThpLimit(well, it->second);
+            this->imposeWellThpLimit(well, this->wellThpLimitAtNode(it->first, it->second));
         } else if (it == this->nodePressures(*domain).end()
                    || (well.isProducer() && this->invalidNodes(*domain).count(it->first) > 0)) {
             // Reapply a retained limit after network detachment or well reconstruction,

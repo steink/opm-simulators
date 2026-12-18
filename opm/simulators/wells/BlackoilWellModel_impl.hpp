@@ -1941,14 +1941,7 @@ namespace Opm {
             || this->schedule().glo(reportStepIdx).active()) {
             return false;
         }
-        const auto& network = this->schedule()[reportStepIdx].network();
-        if (!network.active()) {
-            return false;
-        }
-        const auto names = network.node_names();
-        return std::none_of(names.begin(), names.end(),
-                            [&network](const std::string& name)
-                            { return network.node(name).as_choke(); });
+        return this->schedule()[reportStepIdx].network().active();
     }
 
     template<typename TypeTag>
@@ -2432,7 +2425,8 @@ namespace Opm {
     {
         ProdGroupTreeBalancer::WellRateMap<Scalar> model_rates;
         auto* const rates = model_limits ? &model_rates : nullptr;
-        const auto limits = prepareWellsForBalancing_(deferred_logger, rates);
+        const auto choke_groups = this->network_.manifoldGroups(reportStepIdx);
+        const auto limits = prepareWellsForBalancing_(deferred_logger, rates, choke_groups);
         this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ false);
         auto balanced = ProdGroupTreeBalancer::balanceGroupTree(
             *this,
@@ -2441,7 +2435,8 @@ namespace Opm {
             param_.group_tree_balancer_tolerance_,
             limits,
             deferred_logger,
-            rates);
+            rates,
+            &choke_groups);
         this->network().setBalancedGroupTree(balanced.tree);
         return balanced;
     }
@@ -2499,7 +2494,8 @@ namespace Opm {
     std::unordered_map<std::string, std::pair<int, typename BlackoilWellModel<TypeTag>::Scalar>>
     BlackoilWellModel<TypeTag>::
     prepareWellsForBalancing_(DeferredLogger& deferred_logger,
-                              ProdGroupTreeBalancer::WellRateMap<Scalar>* modelRates)
+                              ProdGroupTreeBalancer::WellRateMap<Scalar>* modelRates,
+                              const std::unordered_set<std::string>& chokeGroups)
     {
         OPM_TIMEFUNCTION();
         const int reportStep = this->reportStepIndex();
@@ -2537,18 +2533,45 @@ namespace Opm {
             // stops. Without a model (no tubing table, no usable IPR), the
             // estimate below.
             if (modelRates != nullptr) {
-                const auto thp = well->wellHasTHPConstraints(this->summaryState())
-                    ? std::optional<Scalar>(well->getTHPConstraint(this->summaryState()))
-                    : std::nullopt;
+                // A well of a subsea manifold: its limit with the choke open,
+                // its THP at its node's pressure (once the network has one);
+                // its rates at the manifold's common THP, which split the
+                // manifold's rate as the network does at that THP.
+                const auto& group = well->wellEcl().groupName();
+                const bool at_manifold = chokeGroups.count(group) > 0;
+                std::optional<Scalar> node_pressure;
+                if (at_manifold) {
+                    const auto& pressures = this->network_.nodePressures();
+                    if (const auto it = pressures.find(group); it != pressures.end()) {
+                        node_pressure = it->second;
+                    }
+                }
+                const auto thp = node_pressure.has_value() ? node_pressure
+                    : (well->wellHasTHPConstraints(this->summaryState())
+                           ? std::optional<Scalar>(well->getTHPConstraint(this->summaryState()))
+                           : std::nullopt);
                 const auto data = modelData.find(well->name());
                 if (data != modelData.end()) {
                     const auto limit = this->network_.groupTreeBalancerLimit(well->name(), data->second,
                                                                              thp, reportStep);
                     const bool capped_at_own_thp = limit.has_value() && limit->capped
-                        && !well->getDynamicThpLimit().has_value();
+                        && !well->getDynamicThpLimit().has_value() && !at_manifold;
                     if (limit.has_value() && !capped_at_own_thp) {
                         localLimits[well->name()] = {static_cast<int>(limit->mode), limit->value};
-                        if (well->parallelWellInfo().isOwner()) {
+                        if (well->parallelWellInfo().isOwner() && at_manifold) {
+                            const auto theta = this->network_.groupTreeManifoldThp(group);
+                            auto at_theta = limit;
+                            if (theta.has_value() && thp.has_value() && *theta > *thp) {
+                                at_theta = this->network_.groupTreeBalancerLimit(
+                                    well->name(), data->second, theta, reportStep);
+                            }
+                            const auto& q = at_theta.has_value() ? at_theta->bound_rates
+                                                                 : limit->bound_rates;
+                            const bool flows = std::any_of(
+                                q.begin(), q.end(), [](const Scalar v) { return v > Scalar{0}; });
+                            // Where it cannot lift there, its current rates (fractions only).
+                            localRates[well->name()] = flows ? q : limit->rates;
+                        } else if (well->parallelWellInfo().isOwner()) {
                             localRates[well->name()] = limit->rates;
                         }
                         continue;
@@ -2707,9 +2730,11 @@ namespace Opm {
         // Owned from here on, so the group-data update below leaves the
         // committed targets alone.
         this->setBalancerOwnsProduction(true);
+        const auto choke_groups = this->network_.manifoldGroups(reportStepIdx);
         const auto balanced = ProdGroupTreeBalancer::balanceGroupTree(
             *this, this->summaryState(), reportStepIdx,
-            param_.group_tree_balancer_tolerance_, limits, deferred_logger);
+            param_.group_tree_balancer_tolerance_, limits, deferred_logger,
+            static_cast<const ProdGroupTreeBalancer::WellRateMap<Scalar>*>(nullptr), &choke_groups);
         this->commitBalancedTree_(balanced.tree, /*commitRates=*/false, deferred_logger);
         this->updateAndCommunicateGroupData(reportStepIdx, /*update_wellgrouptarget*/ true);
         if (this->terminal_output_) {

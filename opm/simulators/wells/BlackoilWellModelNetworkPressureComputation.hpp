@@ -644,9 +644,12 @@ private:
             const auto vfp_table = (*upbranch).vfp_table();
             if (!vfp_table) {
                 // Table number specified as 9999 in the deck, no pressure loss.
-                if (network_.node(node).as_choke()) {
-                    // Node pressure is set to the group THP.
-                    node_pressures_[node] = well_model_.groupStateHelper().groupState().well_group_thp(node);
+                const auto& group_state = well_model_.groupStateHelper().groupState();
+                if (network_.node(node).as_choke() && group_state.is_autochoke_group(node)) {
+                    // Node pressure is set to the group THP. Not with the
+                    // group-tree solver, which has the choke upstream of the
+                    // node and sets no group THP.
+                    node_pressures_[node] = group_state.well_group_thp(node);
                 } else {
                     node_pressures_[node] = up_press;
                 }

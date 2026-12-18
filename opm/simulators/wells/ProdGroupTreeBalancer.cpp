@@ -2538,6 +2538,102 @@ template<class Scalar>
 void collectActiveNode(const Tree<Scalar>& tree, const std::string& name,
                        const GuideRate& guideRate,
                        const std::unordered_set<std::string>& networkThpWells,
+                       FlatNetworkInput<Scalar>& out);
+
+/// The production of manifold \p name in \p mode as the balancer gave it: its
+/// wells' rates with their efficiencies (each well's RESV coefficients).
+template<class Scalar>
+Scalar manifoldRate(const Tree<Scalar>& tree, const std::string& name,
+                    const Well::ProducerCMode mode)
+{
+    Scalar sum = 0;
+    for (const auto& w : tree.at(name).children) {
+        const auto it = tree.find(w);
+        if (it != tree.end() && it->second.type == ProdNodeType::Well) {
+            const auto& well = it->second;
+            sum -= well.efficiencyFactor * projectOnMode(well.rates, mode, well.resvCoeff);
+        }
+    }
+    return sum;
+}
+
+/// A manifold's own target where its own limits do not bind (it is not
+/// Individual): the tightest of them, by the ratio of limit to its rate in
+/// that limit's mode. Its choke is open in the balancer, but the network may
+/// close it. Without own limits nothing (target 0).
+template<class Scalar>
+void setTightestOwnTarget(const Tree<Scalar>& tree, const std::string& name,
+                          FlatActiveNode<Scalar>& entry)
+{
+    Scalar best = std::numeric_limits<Scalar>::max();
+    for (const auto& [mode, value] : tree.at(name).Limits) {
+        const Scalar rate = manifoldRate(tree, name, mode);
+        const Scalar ratio = (rate > Scalar(0)) ? value / rate : std::numeric_limits<Scalar>::max();
+        if (entry.mode == Well::ProducerCMode::CMODE_UNDEFINED || ratio < best) {
+            entry.mode = mode;
+            entry.target = value;
+            best = ratio;
+        }
+    }
+}
+
+/// Append manifold \p name's entry -- \p entry, its target already set -- and
+/// its wells' (FlatActiveNode's manifold case). A well at an own limit is
+/// pinned there as any Individual well; every other one is on the network's
+/// THP, the manifold's common THP, whatever the balancer made of it: on its
+/// share of the manifold's rate the network sets its THP, and at its THP bound
+/// (with the choke open) it is on that THP anyway.
+template<class Scalar>
+void collectManifold(const Tree<Scalar>& tree, const std::string& name,
+                     FlatActiveNode<Scalar> entry,
+                     const GuideRate& guideRate,
+                     const std::unordered_set<std::string>& networkThpWells,
+                     FlatNetworkInput<Scalar>& out)
+{
+    entry.manifold = true;
+    for (const auto& w : tree.at(name).children) {
+        const auto it = tree.find(w);
+        if (it == tree.end() || it->second.type != ProdNodeType::Well) {
+            continue;
+        }
+        const auto& well = it->second;
+        entry.activeChildren.push_back({w, accumulatedEfficiency(tree, w, name)});
+        if (well.modeCategory == ProdNodeModeCategory::Individual
+            && well.mode != Well::ProducerCMode::THP) {
+            collectActiveNode(tree, w, guideRate, networkThpWells, out);
+            continue;
+        }
+        FlatActiveNode<Scalar> thpWell;
+        thpWell.name = w;
+        thpWell.type = ProdNodeType::Well;
+        thpWell.mode = Well::ProducerCMode::THP;
+        thpWell.networkThp = true;
+        thpWell.resvCoeff = well.resvCoeff;
+        thpWell.wellRates = {{-well.rates[kOil], -well.rates[kWater], -well.rates[kGas]}};
+        out.push_back(std::move(thpWell));
+    }
+    out.push_back(std::move(entry));
+}
+
+/// A manifold that is not Individual, with no share from an Active node
+/// above: its tightest own limit as its target, or none.
+template<class Scalar>
+void collectManifoldOnOwnLimits(const Tree<Scalar>& tree, const std::string& name,
+                                const GuideRate& guideRate,
+                                const std::unordered_set<std::string>& networkThpWells,
+                                FlatNetworkInput<Scalar>& out)
+{
+    FlatActiveNode<Scalar> entry;
+    entry.name = name;
+    entry.type = ProdNodeType::Group;
+    setTightestOwnTarget(tree, name, entry);
+    collectManifold(tree, name, std::move(entry), guideRate, networkThpWells, out);
+}
+
+template<class Scalar>
+void collectActiveNode(const Tree<Scalar>& tree, const std::string& name,
+                       const GuideRate& guideRate,
+                       const std::unordered_set<std::string>& networkThpWells,
                        FlatNetworkInput<Scalar>& out)
 {
     if (tree.count(name) == 0) {
@@ -2564,6 +2660,12 @@ void collectActiveNode(const Tree<Scalar>& tree, const std::string& name,
         }
         entry.wellRates = {{-node.rates[kOil], -node.rates[kWater], -node.rates[kGas]}};
         out.push_back(std::move(entry));
+        return;
+    }
+
+    if (node.isManifold) {
+        // On its own target.
+        collectManifold(tree, name, std::move(entry), guideRate, networkThpWells, out);
         return;
     }
 
@@ -2599,6 +2701,7 @@ void collectActiveNode(const Tree<Scalar>& tree, const std::string& name,
     // rather than folded into ownWells, since it has its own row (pinned, a
     // THP row, or its own group equation) that already determines it; this
     // node's sum still needs its total, just not tied to this node's lambda.
+    std::unordered_set<std::string> fldManifolds;
     std::function<void(const std::string&)> walk = [&](const std::string& childName) {
         if (tree.count(childName) == 0) {
             return;
@@ -2608,6 +2711,29 @@ void collectActiveNode(const Tree<Scalar>& tree, const std::string& name,
             const Scalar eff = accumulatedEfficiency(tree, childName, name);
             entry.activeChildren.push_back({childName, eff});
             collectActiveNode(tree, childName, guideRate, networkThpWells, out);
+            return;
+        }
+        if (child.isManifold) {
+            // Not on its own target: on its share of this node's (FLD), the
+            // choke open in the balancer where it is short of it; or, not
+            // available for group control, on its own limits. Counted in
+            // this node's sum either way. Its guide rate is converted to
+            // the units of the flattened wells' below.
+            entry.activeChildren.push_back(
+                {childName, accumulatedEfficiency(tree, childName, name)});
+            const Scalar g = child.availableForGroupControl
+                ? nodeGuideRate(tree, child, ctrlMode, guideRate) : Scalar(0);
+            if (g > Scalar(0)) {
+                FlatActiveNode<Scalar> manifold;
+                manifold.name = childName;
+                manifold.type = ProdNodeType::Group;
+                manifold.shareGuideRate = g;
+                fldManifolds.insert(childName);
+                collectManifold(tree, childName, std::move(manifold), guideRate,
+                                networkThpWells, out);
+            } else {
+                collectManifoldOnOwnLimits(tree, childName, guideRate, networkThpWells, out);
+            }
             return;
         }
         if (child.type == ProdNodeType::Well) {
@@ -2641,6 +2767,62 @@ void collectActiveNode(const Tree<Scalar>& tree, const std::string& name,
     for (const auto& childName : node.children) {
         walk(childName);
     }
+    // A FLD manifold's guide rate is one of this node's members' (its
+    // children, through transparent groups), whose shares are their guide
+    // rates times this node's lambda in those units. Its own wells' shares
+    // are their own guide rates times the flattened lambda, which is that
+    // lambda only where no group between them and this node has a guide rate
+    // of its own (a FLD group with a GCONPROD guide rate splits its share by
+    // its wells' guide rates). The manifold's guide rate is converted to the
+    // flattened lambda's units by the two lambdas as balanced: each the rate
+    // per unit guide rate of those on their share.
+    if (!fldManifolds.empty()) {
+        const auto wellMode = groupModeToWellMode(ctrlMode);
+        const auto modeRate = [wellMode](const ProdGroupTreeNode<Scalar>& n) {
+            return -projectOnMode(n.rates, wellMode, n.resvCoeff);
+        };
+        Scalar flatRate = 0;
+        Scalar flatGuide = 0;
+        for (const auto& w : entry.ownWells) {
+            if (w.guideRate > Scalar(0)) {
+                flatRate += modeRate(tree.at(w.name));
+                flatGuide += w.guideRate;
+            }
+        }
+        Scalar memberRate = 0;
+        Scalar memberGuide = 0;
+        std::function<void(const std::string&)> members = [&](const std::string& n) {
+            if (tree.count(n) == 0) {
+                return;
+            }
+            const auto& m = tree.at(n);
+            if (m.modeCategory == ProdNodeModeCategory::Transparent) {
+                for (const auto& c : m.children) {
+                    members(c);
+                }
+                return;
+            }
+            if (m.modeCategory == ProdNodeModeCategory::Group && m.availableForGroupControl
+                && !m.useFallback) {
+                const Scalar g = nodeGuideRate(tree, m, ctrlMode, guideRate);
+                if (g > Scalar(0)) {
+                    memberRate += modeRate(m);
+                    memberGuide += g;
+                }
+            }
+        };
+        for (const auto& c : node.children) {
+            members(c);
+        }
+        const bool both = flatGuide > Scalar(0) && flatRate > Scalar(0) && memberGuide > Scalar(0)
+            && memberRate > Scalar(0);
+        const Scalar ratio = both ? (memberRate / memberGuide) / (flatRate / flatGuide) : Scalar(1);
+        for (auto& e : out) {
+            if (e.manifold && e.shareGuideRate.has_value() && fldManifolds.count(e.name) > 0) {
+                e.shareGuideRate = *e.shareGuideRate * ratio;
+            }
+        }
+    }
     out.push_back(std::move(entry));
 }
 
@@ -2668,6 +2850,11 @@ FlatNetworkInput<Scalar> extractFlatNetworkInput(const Tree<Scalar>& tree,
         const auto& node = tree.at(name);
         if (node.modeCategory == ProdNodeModeCategory::Individual) {
             collectActiveNode(tree, name, guideRate, networkThpWells, out);
+            return;
+        }
+        if (node.isManifold) {
+            // Nothing above it binds within rootName: no share.
+            collectManifoldOnOwnLimits(tree, name, guideRate, networkThpWells, out);
             return;
         }
         if (node.type == ProdNodeType::Well) {
@@ -2752,6 +2939,21 @@ FlatNetworkInput<Scalar> restrictFlatNetworkInput(const FlatNetworkInput<Scalar>
             }
         }
         for (const auto& c : e.activeChildren) {
+            const auto& child = *byName.at(c.name);
+            if (child.manifold && child.shareGuideRate.has_value() && fullyInside(c.name)
+                && tree.count(c.name) > 0) {
+                // A FLD manifold of this node, which is not kept: the rate
+                // the balancer gave it in this node's mode as its target.
+                auto own = child;
+                own.shareGuideRate.reset();
+                own.mode = e.mode;
+                own.target = std::max(manifoldRate(tree, c.name, e.mode), Scalar(0));
+                push(std::move(own));
+                for (const auto& w : child.activeChildren) {
+                    keep(w.name);
+                }
+                continue;
+            }
             restrict(c.name);
         }
     };

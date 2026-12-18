@@ -41,6 +41,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Opm {
@@ -319,6 +320,19 @@ public:
         return this->gatherWellNetworkDataForGroupTree(reportStepIdx);
     }
 
+    /// The subsea manifolds of the active production networks: their nodes
+    /// with an automatic choke (NODEPROP item 3) that are well groups.
+    std::unordered_set<std::string> manifoldGroups(const int reportStepIdx) const;
+
+    /// Manifold \p group's common THP (upstream of its choke) at the last
+    /// group-tree solve that placed it; nullopt if none did.
+    std::optional<Scalar> groupTreeManifoldThp(const std::string& group) const
+    {
+        const auto it = group_tree_manifold_thp_.find(group);
+        return it != group_tree_manifold_thp_.end() ? std::optional<Scalar>(it->second)
+                                                    : std::nullopt;
+    }
+
     /// A producer's limit for the group-tree balancer from the group-tree
     /// solve's model of it (consistent_well_model.md, S2): the bound on its
     /// bhp with its THP at \p thp and no group share, max(b_T, b_O)
@@ -331,12 +345,13 @@ public:
     /// coefficients are then evaluated, as the network solve evaluates them.
     /// nullopt where there is no model: no tubing table, no IPR whose FLO
     /// falls with bhp, or no phase shares; without a THP limit also where its
-    /// own limits give no bound.
+    /// own limits give no bound. Also the rates at the bound (bound_rates).
     struct GroupTreeBalancerLimit
     {
         Well::ProducerCMode mode = Well::ProducerCMode::THP;
         Scalar value = 0;
         std::array<Scalar, 3> rates{};   // [oil, water, gas], production positive
+        std::array<Scalar, 3> bound_rates{};   // at the bound, as rates
         bool capped = false;
     };
     std::optional<GroupTreeBalancerLimit> groupTreeBalancerLimit(const std::string& name,
@@ -466,6 +481,8 @@ protected:
         bool consistent = false;   // the categorization check found nothing
         /// Each well's own rates, [oil, water, gas], positive.
         std::vector<std::pair<std::string, std::array<Scalar, 3>>> well_rates;
+        /// Each manifold's common THP.
+        std::map<std::string, Scalar> manifold_thps;
     };
     /// nullopt if the solve cannot be done (logged at debug level): the caller
     /// then keeps the fixed-point result for that tree.
@@ -579,6 +596,18 @@ protected:
     std::array<std::map<std::string, data::BranchData>, details::domainIndex(details::NetworkDomain::Count)> last_valid_domain_branch_data_;
     // Cached auto-choke THP values used when balancing network groups.
     std::map<std::string, Scalar> well_group_thp_calc_;
+    /// Each subsea manifold's common THP at the last group-tree solve that
+    /// placed it (groupTreeManifoldThp()): its wells' THP limit, and where
+    /// the next solve starts. Not serialized: without it a manifold starts
+    /// with its choke open.
+    std::map<std::string, Scalar> group_tree_manifold_thp_;
+    /// The THP limit of a producer at network node \p group with pressure
+    /// \p node_pressure: the manifold's common THP at a subsea manifold the
+    /// group-tree solve placed, else the node's pressure.
+    Scalar wellThpLimitAtNode(const std::string& group, const Scalar node_pressure) const
+    {
+        return groupTreeManifoldThp(group).value_or(node_pressure);
+    }
 };
 
 } // namespace Opm

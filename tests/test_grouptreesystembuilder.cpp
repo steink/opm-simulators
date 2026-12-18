@@ -45,6 +45,7 @@
 #include <opm/input/eclipse/Units/Units.hpp>
 
 #include <array>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
@@ -357,4 +358,170 @@ BOOST_FIXTURE_TEST_CASE(builder_resolves_a_satellite_group_as_a_fixed_source, Fi
     // The satellite has no network-topology role: node 0 (the terminal),
     // never matched by any node's own flow sum.
     BOOST_CHECK_EQUAL(sys.wells()[(sys.wells()[0].name == "SAT") ? 0 : 1].node, 0);
+}
+
+namespace {
+
+// A THP well at node \p node making about \p pivot oil at 20 bar bhp.
+Sys::WellNetworkData manifoldWellData(const int node, const double pivot)
+{
+    Sys::WellNetworkData wd;
+    wd.node = node;
+    wd.vfp_table = 3;
+    wd.ipr_b[Sys::kOil] = -pivot / (50.0 * unit::barsa);
+    wd.ipr_a[Sys::kOil] = pivot - wd.ipr_b[Sys::kOil] * (20.0 * unit::barsa);
+    return wd;
+}
+
+// A manifold entry B1 with its wells W1 (efficiency 1) and W2 (0.5) on the
+// network's THP.
+Flat manifoldEntries(FlatNode b1)
+{
+    b1.name = "B1";
+    b1.type = ProdNodeType::Group;
+    b1.manifold = true;
+    b1.activeChildren = {{"W1", 1.0}, {"W2", 0.5}};
+    Flat flat;
+    for (const auto* name : {"W1", "W2"}) {
+        FlatNode w;
+        w.name = name;
+        w.type = ProdNodeType::Well;
+        w.mode = Well::ProducerCMode::THP;
+        w.networkThp = true;
+        flat.push_back(w);
+    }
+    flat.push_back(b1);
+    return flat;
+}
+
+} // namespace
+
+// A FLD manifold counted in PLAT's sum: a Manifold at its wells' node with
+// PLAT's index and its guide rate, its wells Thp wells with their efficiency
+// in it as target efficiency. PLAT's target 500, PLAT_WELL's and B1's guide
+// rates alike: each takes 250, which B1 makes with its choke active.
+BOOST_FIXTURE_TEST_CASE(builder_makes_a_fld_manifold, Fixture)
+{
+    Sys sys(props);
+    sys.addNode(Node{"N1", /*parent=*/0, /*vfp_table=*/3, /*efficiency=*/1.0});
+    sys.addNode(Node{"B1", /*parent=*/1, NoTable, /*efficiency=*/1.0});
+    sys.setTerminalPressure(10.0 * unit::barsa);
+
+    const double m3d = unit::cubic(unit::meter) / unit::day;
+    const double target = 500.0 * m3d;
+    const double guide = 100.0 * m3d;
+
+    FlatNode b1;
+    b1.shareGuideRate = guide;
+    auto flat = manifoldEntries(b1);
+    FlatNode plat;
+    plat.name = "PLAT";
+    plat.type = ProdNodeType::Group;
+    plat.mode = Well::ProducerCMode::ORAT;
+    plat.target = target;
+    plat.ownWells.push_back({"PLAT_WELL", guide, /*efficiency=*/1.0});
+    plat.activeChildren.push_back({"B1", 1.0});
+    flat.insert(flat.begin(), plat);   // before the manifold it references
+
+    std::unordered_map<std::string, Sys::WellNetworkData> wellData;
+    wellData["PLAT_WELL"] = manifoldWellData(1, 300.0 * m3d);
+    wellData["W1"] = manifoldWellData(2, 300.0 * m3d);
+    wellData["W2"] = manifoldWellData(2, 300.0 * m3d);
+
+    sys.populateFromFlatNetwork(flat, wellData);
+    BOOST_REQUIRE_EQUAL(sys.numManifolds(), 1);
+    BOOST_REQUIRE_EQUAL(sys.numActiveNodes(), 1);
+    const auto& m = sys.manifolds()[0];
+    BOOST_CHECK_EQUAL(m.name, "B1");
+    BOOST_CHECK_EQUAL(m.node, 2);
+    BOOST_CHECK_EQUAL(m.active_node, 0);
+    BOOST_CHECK_CLOSE(m.guide_rate, guide, 1e-12);
+    const auto& a = sys.activeNodes()[0];
+    BOOST_REQUIRE_EQUAL(a.manifolds.size(), 1U);
+    BOOST_CHECK_EQUAL(a.manifolds[0].first, 0);
+    BOOST_CHECK(a.member_wells.empty());
+    std::array<int, 3> idx{-1, -1, -1};   // PLAT_WELL, W1, W2
+    for (int w = 0; w < sys.numWells(); ++w) {
+        const auto& well = sys.wells()[w];
+        idx[well.name == "PLAT_WELL" ? 0 : (well.name == "W1" ? 1 : 2)] = w;
+    }
+    BOOST_REQUIRE(idx[0] >= 0 && idx[1] >= 0 && idx[2] >= 0);
+    BOOST_CHECK(sys.wells()[idx[0]].kind == Sys::WellKind::Group);
+    for (const int w : {idx[1], idx[2]}) {
+        BOOST_CHECK(sys.wells()[w].kind == Sys::WellKind::Thp);
+        BOOST_CHECK_EQUAL(sys.wells()[w].node, 2);
+        BOOST_REQUIRE(sys.wells()[w].target_efficiency.has_value());
+    }
+    BOOST_CHECK_CLOSE(*sys.wells()[idx[2]].target_efficiency, 0.5, 1e-12);
+
+    sys.finalize();
+    const std::vector<double> guess{12.0 * unit::barsa, 12.0 * unit::barsa};
+    const auto result
+        = NetworkSolve::solve(sys, guess, NetworkSolve::Parameters<double>{1e-7, 50}, FullStep{});
+    BOOST_REQUIRE(result.converged);
+    const auto& q = result.well_phase_rates;
+    const double manifold = q[idx[1]][Sys::kOil] + 0.5 * q[idx[2]][Sys::kOil];
+    BOOST_CHECK_CLOSE(q[idx[0]][Sys::kOil] + manifold, target, 1e-6);
+    BOOST_CHECK_CLOSE(manifold, q[idx[0]][Sys::kOil], 1e-6);   // equal guide rates
+    BOOST_CHECK_GT(result.wellhead_pressure[2], result.node_pressure[2] + 0.1 * unit::barsa);
+}
+
+// Manifold entries that become no Manifold: without a target under PLAT its
+// wells count as PLAT's member wells (efficiency B1's times theirs); a FLD
+// one that no Active node references has none either. With its own target
+// it is a Manifold of its own.
+BOOST_FIXTURE_TEST_CASE(builder_manifold_without_a_share_or_target, Fixture)
+{
+    const double m3d = unit::cubic(unit::meter) / unit::day;
+    std::unordered_map<std::string, Sys::WellNetworkData> wellData;
+    wellData["PLAT_WELL"] = manifoldWellData(1, 300.0 * m3d);
+    wellData["W1"] = manifoldWellData(2, 300.0 * m3d);
+    wellData["W2"] = manifoldWellData(2, 300.0 * m3d);
+    const auto build = [&](const FlatNode& b1, const bool with_plat) {
+        auto sys = std::make_unique<Sys>(props);
+        sys->addNode(Node{"N1", /*parent=*/0, /*vfp_table=*/3, /*efficiency=*/1.0});
+        sys->addNode(Node{"B1", /*parent=*/1, NoTable, /*efficiency=*/1.0});
+        sys->setTerminalPressure(10.0 * unit::barsa);
+        auto flat = manifoldEntries(b1);
+        if (with_plat) {
+            FlatNode plat;
+            plat.name = "PLAT";
+            plat.type = ProdNodeType::Group;
+            plat.mode = Well::ProducerCMode::ORAT;
+            plat.target = 500.0 * m3d;
+            plat.ownWells.push_back({"PLAT_WELL", 1.0, 1.0});
+            plat.activeChildren.push_back({"B1", 0.8});
+            flat.push_back(plat);
+        }
+        sys->populateFromFlatNetwork(flat, wellData);
+        return sys;
+    };
+
+    {
+        const auto sys = build(FlatNode{}, /*with_plat=*/true);
+        BOOST_CHECK_EQUAL(sys->numManifolds(), 0);
+        const auto& members = sys->activeNodes()[0].member_wells;
+        BOOST_REQUIRE_EQUAL(members.size(), 2U);
+        for (const auto& [w, eff] : members) {
+            BOOST_CHECK_CLOSE(eff, sys->wells()[w].name == "W1" ? 0.8 : 0.4, 1e-12);
+        }
+    }
+    {
+        FlatNode b1;
+        b1.shareGuideRate = 1.0;
+        const auto sys = build(b1, /*with_plat=*/false);
+        BOOST_CHECK_EQUAL(sys->numManifolds(), 0);
+        BOOST_CHECK_EQUAL(sys->numWells(), 2);
+    }
+    {
+        FlatNode b1;
+        b1.mode = Well::ProducerCMode::ORAT;
+        b1.target = 250.0 * m3d;
+        const auto sys = build(b1, /*with_plat=*/false);
+        BOOST_REQUIRE_EQUAL(sys->numManifolds(), 1);
+        const auto& m = sys->manifolds()[0];
+        BOOST_CHECK(m.mode == Well::ProducerCMode::ORAT);
+        BOOST_CHECK_CLOSE(m.target, 250.0 * m3d, 1e-12);
+        BOOST_CHECK_EQUAL(m.active_node, -1);
+    }
 }

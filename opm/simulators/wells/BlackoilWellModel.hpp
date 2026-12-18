@@ -408,6 +408,11 @@ template<class Scalar> class WellContributions;
             BlackoilWellModelNetwork<TypeTag>& network() { return network_; }
             const BlackoilWellModelNetwork<TypeTag>& network() const { return network_; }
 
+            /// Whether the group-tree workflow applies at \p reportStepIdx at all
+            /// (groupTreeModeActive_()).
+            bool groupTreeModeActive(const int reportStepIdx) const
+            { return this->groupTreeModeActive_(reportStepIdx); }
+
             std::vector<WellInterfacePtr>& wellContainer() { return well_container_; }
             const std::vector<WellInterfacePtr>& wellContainer() const { return well_container_; }
 
@@ -660,9 +665,9 @@ template<class Scalar> class WellContributions;
 
             /// True if the group-tree workflow applies at \p reportStepIdx at all:
             /// group-tree balancer and network solver, a production network, and
-            /// none of what the workflow does not handle yet (autochoke nodes,
-            /// gas-lift optimisation, reservoir coupling). useGroupTreeWorkflow_()
-            /// adds the per-iteration conditions.
+            /// none of what the workflow does not handle yet (gas-lift
+            /// optimisation, reservoir coupling). useGroupTreeWorkflow_() adds the
+            /// per-iteration conditions.
             bool groupTreeModeActive_(const int reportStepIdx) const;
 
             /// Producers given their initial solve in this timestep's
@@ -688,8 +693,8 @@ template<class Scalar> class WellContributions;
             /// group-tree workflow (timestep_workflow.md, section 3) rather than
             /// updateWellControlsAndNetworkIteration(): group-tree balancer and
             /// network solver, within NUPCOL, a production network to balance,
-            /// and none of what that workflow does not handle yet (autochoke
-            /// nodes, gas-lift optimisation, reservoir coupling).
+            /// and none of what that workflow does not handle yet (gas-lift
+            /// optimisation, reservoir coupling).
             bool useGroupTreeWorkflow_(const bool mandatory_network_balance) const;
 
             /// One A round of the group-tree workflow, in the outer loop's place
@@ -942,10 +947,14 @@ template<class Scalar> class WellContributions;
             ///   lift there), and their rates in the tree from it, returned here, the
             ///   same on every rank. The caller passes them on as the balancer's
             ///   rateOverride. The IPRs must be fresh (refreshGroupTreeWellModels()).
+            ///   A well of a subsea manifold (\p chokeGroups) has its limit with the
+            ///   choke open, at its node's pressure, and its rates at the manifold's
+            ///   common THP (the last group-tree solve's, else the node's pressure).
             /// @return The globally-consistent limits map (see gatherWellLimits_()).
             std::unordered_map<std::string, std::pair<int, Scalar>>
             prepareWellsForBalancing_(DeferredLogger& deferred_logger,
-                                      ProdGroupTreeBalancer::WellRateMap<Scalar>* modelRates = nullptr);
+                                      ProdGroupTreeBalancer::WellRateMap<Scalar>* modelRates = nullptr,
+                                      const std::unordered_set<std::string>& chokeGroups = {});
 
             /// @brief gatherWellLimits_() for the wells' rates in the balancer's tree:
             ///   each rank contributes the wells it owns.

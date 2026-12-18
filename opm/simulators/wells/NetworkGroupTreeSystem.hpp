@@ -499,6 +499,13 @@ public:
     ///    FlatWellShare's own doc comment) via wellNetworkData, and
     ///    active_children/member_wells resolved from activeChildren by
     ///    looking up the referenced entry's own type.
+    ///  - manifold: a Manifold at its wells' node (they are entries of their
+    ///    own, each with the efficiency the manifold's activeChildren give it
+    ///    as its target_efficiency), counted in the sum of every Active node
+    ///    that references it (manifolds), FLD (shareGuideRate) in that of the
+    ///    one that does. Without a target, or without a well at a node, no
+    ///    Manifold: its node is an ordinary one, its wells member wells of the
+    ///    Active node referencing it.
     /// Memoized by name so a FlatNetworkInput's actual ordering (children can
     /// precede or follow the parent that references them) never matters.
     void populateFromFlatNetwork(const ProdGroupTreeBalancer::FlatNetworkInput<Scalar>& flat,
@@ -551,6 +558,7 @@ public:
 
         std::function<int(const std::string&)> ensureWell;
         std::function<int(const std::string&)> ensureActive;
+        std::unordered_map<std::string, int> manifoldIdx;   // -1: no Manifold
 
         ensureWell = [&](const std::string& name) -> int {
             if (const auto it = wellIdx.find(name); it != wellIdx.end()) {
@@ -594,6 +602,40 @@ public:
             return idx;
         };
 
+        // A manifold's wells, and its Manifold if it has one (index, else
+        // -1); \p active the Active node that references it (-1: none).
+        const auto ensureManifold = [&](const std::string& name, const int active) -> int {
+            const auto& src = *byName.at(name);
+            if (const auto it = manifoldIdx.find(name); it != manifoldIdx.end()) {
+                return it->second;
+            }
+            int node = 0;
+            for (const auto& w : src.activeChildren) {
+                const int wIdx = ensureWell(w.name);
+                wells_[wIdx].target_efficiency = w.efficiency;
+                node = std::max(node, wells_[wIdx].node);
+            }
+            const bool share = src.shareGuideRate.has_value() && active >= 0;
+            int idx = -1;
+            if (node > 0
+                && (share || (!src.shareGuideRate.has_value() && src.target > Scalar{0}))) {
+                Manifold m;
+                m.name = name;
+                m.node = node;
+                if (share) {
+                    m.active_node = active;
+                    m.guide_rate = *src.shareGuideRate;
+                } else {
+                    m.mode = src.mode;
+                    m.target = src.target;
+                    m.resv_coeff = src.resvCoeff;
+                }
+                idx = addManifold(std::move(m));
+            }
+            manifoldIdx[name] = idx;
+            return idx;
+        };
+
         ensureActive = [&](const std::string& name) -> int {
             if (const auto it = activeIdx.find(name); it != activeIdx.end()) {
                 return it->second;
@@ -633,7 +675,17 @@ public:
             }
             for (const auto& child : src.activeChildren) {
                 const auto& childSrc = *byName.at(child.name);
-                if (childSrc.satelliteRates.has_value()) {
+                if (childSrc.manifold) {
+                    const int m = ensureManifold(child.name, idx);
+                    if (m >= 0) {
+                        activeNodes_[idx].manifolds.emplace_back(m, child.efficiency);
+                    } else {
+                        for (const auto& w : childSrc.activeChildren) {
+                            activeNodes_[idx].member_wells.emplace_back(
+                                wellIdx.at(w.name), child.efficiency * w.efficiency);
+                        }
+                    }
+                } else if (childSrc.satelliteRates.has_value()) {
                     const int wIdx = ensureSatellite(child.name);
                     activeNodes_[idx].member_wells.emplace_back(wIdx, child.efficiency);
                 } else if (childSrc.type == ProdNodeType::Well) {
@@ -652,10 +704,24 @@ public:
                 ensureSatellite(e.name);
             } else if (e.type == ProdNodeType::Well) {
                 ensureWell(e.name);
-            } else {
+            } else if (!e.manifold) {
                 ensureActive(e.name);
             }
         }
+        // Manifolds no Active node references (a FLD one without its Active
+        // node -- restrictFlatNetworkInput() gives it an own target -- has no
+        // target here).
+        for (const auto& e : flat) {
+            if (e.manifold) {
+                ensureManifold(e.name, -1);
+            }
+        }
+    }
+
+    /// Where manifold \p m's THP theta starts (0: at its node's pressure).
+    void setManifoldStartThp(const int m, const Scalar thp)
+    {
+        manifolds_[m].start_thp = thp;
     }
 
     void finalize()

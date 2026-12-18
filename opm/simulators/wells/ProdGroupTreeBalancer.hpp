@@ -124,6 +124,17 @@ struct FlatChildRef
 /// carried as the full three-phase rate rather than a single mode-projected
 /// scalar (a satellite's ancestor can be on any mode, not necessarily the
 /// satellite's own). ownWells/activeChildren are empty for this case too.
+///
+/// A subsea manifold (markManifold(), type == Group, manifold == true) is a
+/// fifth case, whatever its category: its wells produce at a common THP behind
+/// its choke, so they are neither ownWells of an Active node nor flattened
+/// into one. Its activeChildren are its wells, each an entry of its own (on
+/// the network's THP, networkThp, unless pinned at an own limit), with the
+/// efficiency its rate counts with in the manifold's production. Its target
+/// is its own (mode, target), or with shareGuideRate set its share
+/// shareGuideRate * lambda of the Active node whose activeChildren list it
+/// (FLD), or neither (target 0: nothing it must meet, its choke open). Every
+/// Active node above it counts it through activeChildren as any other entry.
 template<class Scalar>
 struct FlatActiveNode
 {
@@ -137,6 +148,8 @@ struct FlatActiveNode
     // type == Well only: the well's balanced rates, [oil, water, gas],
     // positive = production -- what a well fixed by its own limit produces.
     std::optional<std::array<Scalar, 3>> wellRates;
+    bool manifold{false};                    // a subsea manifold, see above
+    std::optional<Scalar> shareGuideRate;    // FLD manifold: guide rate in its Active node's mode
     std::vector<FlatWellShare<Scalar>> ownWells;
     std::vector<FlatChildRef<Scalar>> activeChildren;
 };
@@ -178,7 +191,9 @@ FlatNetworkInput<Scalar> extractFlatNetworkInput(const Tree<Scalar>& tree,
 /// are pinned at the rates the balancer gave them (\p tree), and its nested
 /// entries are restricted the same way. Inside wells on their own limits are
 /// kept as they are; everything outside is dropped. Satellite groups count as
-/// inside (they have no network node to be outside of).
+/// inside (they have no network node to be outside of). A FLD manifold whose
+/// Active node is not kept gets the rate the balancer gave it, in that node's
+/// mode, as its own target.
 template<class Scalar>
 FlatNetworkInput<Scalar> restrictFlatNetworkInput(const FlatNetworkInput<Scalar>& flat,
                                                   const Tree<Scalar>& tree,

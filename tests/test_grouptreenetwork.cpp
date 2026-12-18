@@ -1017,3 +1017,180 @@ BOOST_AUTO_TEST_CASE(manifold_uses_its_groups_guide_rate)
     BOOST_CHECK_CLOSE(oilPerDay(tree, "W3"), 150.0, 1e-6);
     checkManifoldSplit(tree, 1.0);
 }
+
+namespace {
+
+std::map<std::string, ProdGroupTreeBalancer::FlatActiveNode<double>>
+flatByName(const ProdGroupTreeBalancer::FlatNetworkInput<double>& flat)
+{
+    std::map<std::string, ProdGroupTreeBalancer::FlatActiveNode<double>> out;
+    for (const auto& e : flat) {
+        BOOST_CHECK(out.count(e.name) == 0);
+        out.emplace(e.name, e);
+    }
+    return out;
+}
+
+// B1's wells in the flat input: W1 on the network's THP, W2 too or at its
+// own ORAT limit (200).
+void checkManifoldWells(
+    const std::map<std::string, ProdGroupTreeBalancer::FlatActiveNode<double>>& flat,
+    const bool w2_at_own_limit)
+{
+    const auto& b1 = flat.at("B1");
+    BOOST_CHECK(b1.manifold);
+    BOOST_REQUIRE_EQUAL(b1.activeChildren.size(), 2U);
+    BOOST_CHECK_EQUAL(b1.activeChildren[0].name, "W1");
+    BOOST_CHECK_CLOSE(b1.activeChildren[0].efficiency, 1.0, 1e-12);
+    BOOST_CHECK_EQUAL(b1.activeChildren[1].name, "W2");
+    BOOST_CHECK_CLOSE(b1.activeChildren[1].efficiency, 0.5, 1e-12);
+    BOOST_CHECK(flat.at("W1").networkThp);
+    BOOST_CHECK(flat.at("W1").mode == Well::ProducerCMode::THP);
+    const auto& w2 = flat.at("W2");
+    if (w2_at_own_limit) {
+        BOOST_CHECK(!w2.networkThp);
+        BOOST_CHECK(w2.mode == Well::ProducerCMode::ORAT);
+        BOOST_CHECK_CLOSE(w2.target * kDay, 200.0, 1e-6);
+    } else {
+        BOOST_CHECK(w2.networkThp);
+    }
+}
+
+} // namespace
+
+// The flat input of a FLD manifold: an entry of its own, counted in PLAT's
+// sum, with its guide rate (2 per day, as W3's) for its share of PLAT's lambda, and
+// its wells as entries of their own. Above its capacity its share is the
+// same: the network opens its choke.
+BOOST_AUTO_TEST_CASE(flat_input_with_a_fld_manifold)
+{
+    Opm::Parser parser;
+    const auto deck = parser.parseString(kEmptyDeck);
+    const EclipseState es{deck};
+    const Schedule schedule{deck, es};
+    const auto guide_rate = wellGuideRates(schedule, 2.0);
+    DeferredLogger logger;
+
+    for (const double target : {1000.0, 1400.0}) {
+        auto tree = buildManifoldTree(target, true, std::nullopt);
+        BOOST_REQUIRE(ProdGroupTreeBalancer::balanceTreeForTesting(tree, guide_rate, 1e-8, logger));
+        const auto flat = flatByName(
+            ProdGroupTreeBalancer::extractFlatNetworkInput(tree, std::string("FIELD"), guide_rate));
+        BOOST_REQUIRE(flat.count("PLAT") && flat.count("B1") && flat.count("W1")
+                      && flat.count("W2"));
+        const auto& plat = flat.at("PLAT");
+        BOOST_REQUIRE_EQUAL(plat.ownWells.size(), 1U);
+        BOOST_CHECK_EQUAL(plat.ownWells[0].name, "W3");
+        BOOST_REQUIRE_EQUAL(plat.activeChildren.size(), 1U);
+        BOOST_CHECK_EQUAL(plat.activeChildren[0].name, "B1");
+        const auto& b1 = flat.at("B1");
+        BOOST_REQUIRE(b1.shareGuideRate.has_value());
+        BOOST_CHECK_CLOSE(*b1.shareGuideRate, 2.0 / kDay, 1e-6);
+        checkManifoldWells(flat, /*w2_at_own_limit=*/target > 1200.0);
+    }
+}
+
+// A manifold on its own target: its entry has that target and no share.
+BOOST_AUTO_TEST_CASE(flat_input_with_a_manifold_on_its_own_target)
+{
+    Opm::Parser parser;
+    const auto deck = parser.parseString(kEmptyDeck);
+    const EclipseState es{deck};
+    const Schedule schedule{deck, es};
+    const auto guide_rate = wellGuideRates(schedule, 2.0);
+    DeferredLogger logger;
+
+    auto tree = buildManifoldTree(1000.0, false, 280.0);
+    BOOST_REQUIRE(ProdGroupTreeBalancer::balanceTreeForTesting(tree, guide_rate, 1e-8, logger));
+    const auto flat = flatByName(
+        ProdGroupTreeBalancer::extractFlatNetworkInput(tree, std::string("FIELD"), guide_rate));
+    BOOST_REQUIRE(flat.count("PLAT") && flat.count("B1"));
+    const auto& b1 = flat.at("B1");
+    BOOST_CHECK(!b1.shareGuideRate.has_value());
+    BOOST_CHECK(b1.mode == Well::ProducerCMode::ORAT);
+    BOOST_CHECK_CLOSE(b1.target * kDay, 280.0, 1e-6);
+    const auto& plat = flat.at("PLAT");
+    BOOST_REQUIRE_EQUAL(plat.activeChildren.size(), 1U);
+    BOOST_CHECK_EQUAL(plat.activeChildren[0].name, "B1");
+    checkManifoldWells(flat, /*w2_at_own_limit=*/false);
+}
+
+// W3 below C1, which has a guide rate of its own (5) against B1's (35): the
+// balancer splits PLAT's 500 as 437.5 / 62.5. W3's guide rate (15) stands for
+// C1's 5 in the flattened PLAT sum, so B1's becomes 35 * 15 / 5 = 105: the
+// network then splits as the balancer does.
+BOOST_AUTO_TEST_CASE(flat_input_converts_a_manifolds_guide_rate)
+{
+    std::string deckString{kEmptyDeck};
+    const std::string schedule_kw{"SCHEDULE\n"};
+    deckString.replace(deckString.find(schedule_kw), schedule_kw.size(),
+                       "SCHEDULE\n"
+                       "GRUPTREE\n 'PLAT' 'FIELD' /\n 'B1' 'PLAT' /\n 'C1' 'PLAT' /\n/\n"
+                       "GCONPROD\n 'B1' 'FLD' 5* 'YES' 35 'OIL' /\n"
+                       " 'C1' 'FLD' 5* 'YES' 5 'OIL' /\n/\n");
+    Opm::Parser parser;
+    const auto deck = parser.parseString(deckString);
+    const EclipseState es{deck};
+    const Schedule schedule{deck, es};
+    auto guide_rate = wellGuideRates(schedule, 15.0 * kDay);
+    guide_rate.compute("B1", 0, 0.0, 350.0, 0.0, 125.0);
+    guide_rate.compute("C1", 0, 0.0, 1000.0, 0.0, 0.0);
+    BOOST_REQUIRE(guide_rate.has("B1") && guide_rate.has("C1"));
+    DeferredLogger logger;
+
+    auto tree = buildManifoldTree(500.0, true, std::nullopt);
+    {
+        ProdGroupTreeNode<double> c1;
+        c1.name = "C1";
+        c1.type = ProdNodeType::Group;
+        c1.parent = "PLAT";
+        c1.children = {"W3"};
+        c1.preferredMode = Group::ProductionCMode::FLD;
+        c1.hasGuideRate = true;
+        c1.rates = tree.at("W3").rates;
+        c1.initialRates = c1.rates;
+        tree.emplace("C1", std::move(c1));
+        tree.at("W3").parent = "C1";
+        tree.at("PLAT").children = {"B1", "C1"};
+    }
+    BOOST_REQUIRE(ProdGroupTreeBalancer::balanceTreeForTesting(tree, guide_rate, 1e-8, logger));
+    BOOST_CHECK_CLOSE(oilPerDay(tree, "B1"), 437.5, 1e-6);
+    BOOST_CHECK_CLOSE(oilPerDay(tree, "W3"), 62.5, 1e-6);
+
+    const auto flat = flatByName(
+        ProdGroupTreeBalancer::extractFlatNetworkInput(tree, std::string("FIELD"), guide_rate));
+    BOOST_REQUIRE(flat.count("PLAT") && flat.count("B1"));
+    const auto& plat = flat.at("PLAT");
+    BOOST_REQUIRE_EQUAL(plat.ownWells.size(), 1U);
+    BOOST_CHECK_EQUAL(plat.ownWells[0].name, "W3");
+    BOOST_CHECK_CLOSE(plat.ownWells[0].guideRate, 15.0, 1e-6);
+    const auto& b1 = flat.at("B1");
+    BOOST_REQUIRE(b1.shareGuideRate.has_value());
+    BOOST_CHECK_CLOSE(*b1.shareGuideRate, 105.0, 1e-6);
+}
+
+// Restricted to B1's wells, PLAT's target cannot be met within the solve: B1
+// gets the rate the balancer gave it (500 oil) as its own target.
+BOOST_AUTO_TEST_CASE(flat_input_restricted_without_a_manifolds_active_node)
+{
+    Opm::Parser parser;
+    const auto deck = parser.parseString(kEmptyDeck);
+    const EclipseState es{deck};
+    const Schedule schedule{deck, es};
+    const auto guide_rate = wellGuideRates(schedule, 2.0);
+    DeferredLogger logger;
+
+    auto tree = buildManifoldTree(1000.0, true, std::nullopt);
+    BOOST_REQUIRE(ProdGroupTreeBalancer::balanceTreeForTesting(tree, guide_rate, 1e-8, logger));
+    const auto all
+        = ProdGroupTreeBalancer::extractFlatNetworkInput(tree, std::string("FIELD"), guide_rate);
+    const auto flat
+        = flatByName(ProdGroupTreeBalancer::restrictFlatNetworkInput(all, tree, {"W1", "W2"}));
+    BOOST_CHECK_EQUAL(flat.size(), 3U);
+    BOOST_REQUIRE(flat.count("B1"));
+    const auto& b1 = flat.at("B1");
+    BOOST_CHECK(!b1.shareGuideRate.has_value());
+    BOOST_CHECK(b1.mode == Well::ProducerCMode::ORAT);
+    BOOST_CHECK_CLOSE(b1.target * kDay, 500.0, 1e-6);
+    checkManifoldWells(flat, /*w2_at_own_limit=*/false);
+}

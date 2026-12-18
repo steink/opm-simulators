@@ -3043,6 +3043,14 @@ GroupStateHelper<Scalar, IndexTraits>::isAutoChokeGroupUnderperforming_(const Gr
     // Find the ancestor group that has actual control
     const auto& control_group_name = this->controlGroup_(group);
     const auto& control_group = this->schedule_.getGroup(control_group_name, this->report_step_);
+    // No ancestor on a target of its own (on FLD or NONE up to the top, e.g.
+    // a group the group-tree balancer found short of its target): no target
+    // to underperform.
+    const auto control_group_ctrl = this->groupState().production_control(control_group_name);
+    if (control_group_ctrl == Group::ProductionCMode::FLD
+        || control_group_ctrl == Group::ProductionCMode::NONE) {
+        return false;
+    }
 
     // Calculate target rate for this auto choke group using a guide rate ratio
     // formula. This is an approximation that ignores intermediate reductions.
