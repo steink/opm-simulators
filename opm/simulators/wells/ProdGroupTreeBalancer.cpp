@@ -234,6 +234,39 @@ Scalar getGuideRateForMode(const std::string& name,
     return gr >= Scalar(0) ? gr : 0.0;
 }
 
+/// The guide rate of \p node in mode \p ctrlMode. A manifold's well has its
+/// own rate in that mode; a manifold whose group has no guide rate of its own
+/// has its wells' ordinary ones, weighted by their efficiency factors (as the
+/// balancer weighs the wells of a group without one): all of them are its
+/// members, though none of them is GRUP.
+template<class Scalar>
+Scalar nodeGuideRate(const Tree<Scalar>& tree,
+                     const ProdGroupTreeNode<Scalar>& node,
+                     Group::ProductionCMode ctrlMode,
+                     const GuideRate& guideRate)
+{
+    if (productionCModeToGuideTarget(ctrlMode) == GuideRateModel::Target::NONE) {
+        return -1.0;
+    }
+    if (node.guideRateFromRates) {
+        return std::max(-projectOnMode(node.initialRates, groupModeToWellMode(ctrlMode),
+                                       node.resvCoeff),
+                        Scalar(0));
+    }
+    if (!node.isManifold || guideRate.has(node.name)) {
+        return getGuideRateForMode(node.name, node.initialRates, ctrlMode, guideRate);
+    }
+    Scalar sum = Scalar(0);
+    for (const auto& child : node.children) {
+        if (const auto it = tree.find(child); it != tree.end()) {
+            const auto& well = it->second;
+            sum += well.efficiencyFactor
+                * getGuideRateForMode(child, well.initialRates, ctrlMode, guideRate);
+        }
+    }
+    return sum;
+}
+
 // ---------------------------------------------------------------------------
 
 template<class Scalar, typename IndexTraits>
@@ -527,12 +560,11 @@ void propagateGuideRatesAndMode(Tree<Scalar>& tree,
                                (node.mode != Well::ProducerCMode::NONE);
         const auto groupMode = validMode ? wellModeToGroupMode(node.mode) : node.preferredMode;
         node.groupTarget.ctrlMode  = groupMode;
-        node.groupTarget.guideRate = getGuideRateForMode(nodeName, node.initialRates, groupMode, guideRate);
+        node.groupTarget.guideRate = nodeGuideRate(tree, node, groupMode, guideRate);
 
         // Also fill groupTargetFallback using the preferred mode.
         node.groupTargetFallback.ctrlMode  = node.preferredMode;
-        node.groupTargetFallback.guideRate = getGuideRateForMode(
-            nodeName, node.initialRates, node.preferredMode, guideRate);
+        node.groupTargetFallback.guideRate = nodeGuideRate(tree, node, node.preferredMode, guideRate);
 
         // A node that is not under group control by the schedule, or has no
         // ancestor with a limit to take a share of, is on its own limits.
@@ -562,13 +594,14 @@ void propagateGuideRatesAndMode(Tree<Scalar>& tree,
 ///    target it is made available for: taken as a user error, so throw. Not a
 ///    std::runtime_error, which would only chop the timestep.
 ///  - otherwise its guide rate is wrong: warn.
-/// A group without one has no well below it with a guide rate.
+/// A group without one has no well below it with a guide rate. A manifold's
+/// well takes its share by its own rates: none of a phase is no error.
 template<class Scalar>
 void checkGuideRates(const Tree<Scalar>& tree, const bool report, DeferredLogger& logger)
 {
     for (const auto& [name, node] : tree) {
         if (!node.hasGuideRate || !node.availableForGroupControl || !node.hasLimitedAncestor
-            || node.isSatellite
+            || node.isSatellite || node.guideRateFromRates
             || productionCModeToGuideTarget(node.preferredMode) == GuideRateModel::Target::NONE
             || node.groupTargetFallback.guideRate > Scalar(0)) {
             continue;
@@ -613,7 +646,8 @@ Tree<Scalar> buildTree(const BlackoilWellModelGeneric<Scalar, IndexTraits>& well
                        const SummaryState& summaryState,
                        int reportStep,
                        const std::unordered_map<std::string, std::pair<int, Scalar>>& limits,
-                       const WellRateMap<Scalar>* rateOverride)
+                       const WellRateMap<Scalar>* rateOverride,
+                       const std::unordered_set<std::string>* chokeGroups)
 {
     const auto& schedule   = wellModel.schedule();
     const auto& wellState  = wellModel.wellState();
@@ -666,6 +700,12 @@ Tree<Scalar> buildTree(const BlackoilWellModelGeneric<Scalar, IndexTraits>& well
         }
     }
 
+    if (chokeGroups != nullptr) {
+        for (const auto& name : *chokeGroups) {
+            markManifold(tree, name);
+        }
+    }
+
     // Top-down pass: propagate effective group control modes, compute guide rates,
     // propagate preferred control, and detect transparent groups.
     propagateGuideRatesAndMode(tree, guideRate, "FIELD",
@@ -673,6 +713,37 @@ Tree<Scalar> buildTree(const BlackoilWellModelGeneric<Scalar, IndexTraits>& well
                                Group::ProductionCMode::NONE,
                                /* parentSeesLimits */ false);
     return tree;
+}
+
+template<class Scalar>
+void markManifold(Tree<Scalar>& tree, const std::string& name)
+{
+    const auto it = tree.find(name);
+    if (it == tree.end() || it->second.type != ProdNodeType::Group) {
+        return;
+    }
+    auto& group = it->second;
+    std::vector<ProdGroupTreeNode<Scalar>*> wells;
+    for (const auto& child : group.children) {
+        if (const auto c = tree.find(child); c != tree.end()) {
+            if (c->second.type != ProdNodeType::Well) {
+                return;   // not a manifold: a group-group choke (not modelled)
+            }
+            wells.push_back(&c->second);
+        }
+    }
+    if (wells.empty()) {
+        return;
+    }
+    group.isManifold = true;
+    group.hasGuideRate = true;
+    for (auto* well : wells) {
+        // The schedule makes an autochoke group's wells unavailable for group
+        // control: within the manifold they are.
+        well->availableForGroupControl = true;
+        well->hasGuideRate = true;
+        well->guideRateFromRates = true;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -903,7 +974,7 @@ void updateGuideRatesForMode(Tree<Scalar>& tree,
         auto& child = tree.at(childName);
         if (child.groupTarget.ctrlMode != modeAsGroupMode) {
             child.groupTarget.ctrlMode = modeAsGroupMode;
-            child.groupTarget.guideRate = getGuideRateForMode(childName, child.initialRates, modeAsGroupMode, guideRate);
+            child.groupTarget.guideRate = nodeGuideRate(tree, child, modeAsGroupMode, guideRate);
         }
     }
 }
@@ -1221,7 +1292,7 @@ void distributeFallbackRates(Tree<Scalar>& tree,
     for (const auto& childName : c) {
         if (tree.count(childName) == 0) continue;
         const auto& child = tree.at(childName);
-        const Scalar preferredGuideRate = getGuideRateForMode(childName, child.initialRates, modePreferred, guideRate);
+        const Scalar preferredGuideRate = nodeGuideRate(tree, child, modePreferred, guideRate);
 
         if (child.useFallback) {
             cFallback.push_back(childName);
@@ -1490,7 +1561,7 @@ struct ModeSwitchResult {
 /// groupTarget control mode and guide rate on a switch.
 ///
 /// \param[in,out] node               Origin node (groupTarget fields may be updated).
-/// \param[in]     nodeName           Node name (for guide-rate lookup).
+/// \param[in]     tree               The tree \p node is in (for its guide rate).
 /// \param[in]     currentMode        Active control mode.
 /// \param[in]     targetMode         Original target mode passed to balanceGroupTree.
 /// \param[in]     targetRate         Original target rate passed to balanceGroupTree.
@@ -1502,7 +1573,7 @@ struct ModeSwitchResult {
 template<class Scalar>
 ModeSwitchResult<Scalar>
 checkAndSwitchMode(ProdGroupTreeNode<Scalar>& node,
-                   const std::string& nodeName,
+                   const Tree<Scalar>& tree,
                    Well::ProducerCMode currentMode,
                    Well::ProducerCMode targetMode,
                    Scalar targetRate,
@@ -1539,7 +1610,7 @@ checkAndSwitchMode(ProdGroupTreeNode<Scalar>& node,
         result.newTarget = projectOnMode(rateSums, newMode, node.resvCoeff) / maxViolation;
         const auto groupMode = wellModeToGroupMode(newMode);
         node.groupTarget.ctrlMode = groupMode;
-        node.groupTarget.guideRate = getGuideRateForMode(nodeName, node.initialRates, groupMode, guideRate);
+        node.groupTarget.guideRate = nodeGuideRate(tree, node, groupMode, guideRate);
     }
 
     return result;
@@ -1707,7 +1778,7 @@ void balanceGroupTree(Tree<Scalar>& tree,
             }
 
             auto switchResult = checkAndSwitchMode(
-                node, nodeName, mode, targetMode, targetRate,
+                node, tree, mode, targetMode, targetRate,
                 guideRate, topSwitchCount, maxTopSwitchCount, tol);
 
             if (switchResult.limitViolated) {
@@ -2158,7 +2229,8 @@ void logTree(const Tree<Scalar>& tree, DeferredLogger& logger)
             break;
         }
 
-        const std::string typeTag = (node.type == ProdNodeType::Well) ? "well " : "group";
+        const std::string typeTag = (node.type == ProdNodeType::Well) ? "well "
+            : node.isManifold ? "manif" : "group";
         logger.debug("ProdGroupTreeBalancer",
             fmt::format("  {:<25} ({})  {:<30}  O={:.1f} W={:.1f} G={:.1f} m3/d",
                         name, typeTag, ctrlInfo, qo, qw, qg));
@@ -2212,9 +2284,12 @@ bool applyTreeToState(const Tree<Scalar>& tree,
             // for (stopped, or without positive rates, so left out of the
             // candidate list) keeps its current mode rather than being handed
             // CMODE_UNDEFINED -- it has nothing better to be switched to.
+            // A manifold's well on its share is on the choke's THP, and has no
+            // group target: the choke, not the well, is controlled.
             const Well::ProducerCMode oldWellCMode = ws.production_cmode;
             if (node.modeCategory== ProdNodeModeCategory::Group) {
-                ws.production_cmode = Well::ProducerCMode::GRUP;
+                ws.production_cmode = node.guideRateFromRates ? Well::ProducerCMode::THP
+                                                              : Well::ProducerCMode::GRUP;
             } else if (node.modeCategory== ProdNodeModeCategory::Individual
                        && node.mode != Well::ProducerCMode::CMODE_UNDEFINED) {
                 ws.production_cmode = node.mode;
@@ -2229,7 +2304,8 @@ bool applyTreeToState(const Tree<Scalar>& tree,
             }
 
             // Update the group target stored in the well state
-            if (node.groupTarget.ctrlMode != Group::ProductionCMode::NONE) {
+            if (node.groupTarget.ctrlMode != Group::ProductionCMode::NONE
+                && !node.guideRateFromRates) {
                 typename SingleWellState<Scalar, IndexTraits>::GroupTarget gt;
                 gt.group_name       = node.groupTarget.groupName;
                 gt.production_cmode = node.groupTarget.ctrlMode;
@@ -2243,7 +2319,8 @@ bool applyTreeToState(const Tree<Scalar>& tree,
             // Update the fallback group target when the active control mode
             // differs from the preferred mode (set by setTargets when !modeIsPref).
             if (node.groupTargetFallback.ctrlMode != Group::ProductionCMode::NONE &&
-                node.groupTargetFallback.ctrlMode != node.groupTarget.ctrlMode) {
+                node.groupTargetFallback.ctrlMode != node.groupTarget.ctrlMode
+                && !node.guideRateFromRates) {
                 typename SingleWellState<Scalar, IndexTraits>::GroupTarget gtFb;
                 gtFb.group_name       = node.groupTargetFallback.groupName;
                 gtFb.production_cmode = node.groupTargetFallback.ctrlMode;
@@ -2321,7 +2398,8 @@ BalancedTree<Scalar> balanceGroupTree(BlackoilWellModelGeneric<Scalar, IndexTrai
                                       Scalar tol,
                                       const std::unordered_map<std::string, std::pair<int, Scalar>>& limits,
                                       DeferredLogger& logger,
-                                      const WellRateMap<Scalar>* rateOverride)
+                                      const WellRateMap<Scalar>* rateOverride,
+                                      const std::unordered_set<std::string>* chokeGroups)
 {
     // Make early return if limits is empty, which means no wells are active/has positive potentials.
     if (limits.empty()) {
@@ -2333,7 +2411,7 @@ BalancedTree<Scalar> balanceGroupTree(BlackoilWellModelGeneric<Scalar, IndexTrai
     }
     OPM_TIMEFUNCTION();
 
-    auto tree = buildTree(wellModel, summaryState, reportStep, limits, rateOverride);
+    auto tree = buildTree(wellModel, summaryState, reportStep, limits, rateOverride, chokeGroups);
     checkGuideRates(tree, wellModel.comm().rank() == 0, logger);
 
     const bool success = runBalancingAlgorithm(wellModel.guideRate(), wellModel.comm().rank(),
@@ -2542,7 +2620,7 @@ void collectActiveNode(const Tree<Scalar>& tree, const std::string& name,
             // so it can never also need the live-THP treatment above.
             if (child.modeCategory == ProdNodeModeCategory::Group && !child.useFallback) {
                 const Scalar eff = accumulatedEfficiency(tree, childName, name);
-                const Scalar gr = getGuideRateForMode(childName, child.initialRates, ctrlMode, guideRate);
+                const Scalar gr = nodeGuideRate(tree, child, ctrlMode, guideRate);
                 entry.ownWells.push_back({childName, gr, eff});
             } else {
                 // Not tied to this node's lambda, but it flows: counted in
@@ -2727,6 +2805,8 @@ categorizationChanges(const Tree<Scalar>& a, const Tree<Scalar>& b, const bool w
 template bool balanceTreeForTesting<double>(
     Tree<double>&, const GuideRate&, double, DeferredLogger&);
 
+template void markManifold<double>(Tree<double>&, const std::string&);
+
 template FlatNetworkInput<double> extractFlatNetworkInput<double>(
     const Tree<double>&, const std::string&, const GuideRate&,
     const std::unordered_set<std::string>&);
@@ -2747,7 +2827,7 @@ template BalancedTree<double> balanceGroupTree<double, BlackOilDefaultFluidSyste
     BlackoilWellModelGeneric<double, BlackOilDefaultFluidSystemIndices>&,
     const SummaryState&, int, double,
     const std::unordered_map<std::string, std::pair<int, double>>&,
-    DeferredLogger&, const WellRateMap<double>*);
+    DeferredLogger&, const WellRateMap<double>*, const std::unordered_set<std::string>*);
 
 template bool applyTreeToState<double, BlackOilDefaultFluidSystemIndices>(
     const Tree<double>&, BlackoilWellModelGeneric<double, BlackOilDefaultFluidSystemIndices>&,
@@ -2765,7 +2845,7 @@ template BalancedTree<float> balanceGroupTree<float, BlackOilDefaultFluidSystemI
     BlackoilWellModelGeneric<float, BlackOilDefaultFluidSystemIndices>&,
     const SummaryState&, int, float,
     const std::unordered_map<std::string, std::pair<int, float>>&,
-    DeferredLogger&, const WellRateMap<float>*);
+    DeferredLogger&, const WellRateMap<float>*, const std::unordered_set<std::string>*);
 
 template bool applyTreeToState<float, BlackOilDefaultFluidSystemIndices>(
     const Tree<float>&, BlackoilWellModelGeneric<float, BlackOilDefaultFluidSystemIndices>&,

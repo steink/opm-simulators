@@ -757,3 +757,263 @@ BOOST_AUTO_TEST_CASE(group_short_of_its_share_leaves_the_rest_to_its_siblings)
     BOOST_CHECK(tree.at("W3").modeCategory == ProdNodeModeCategory::Group);
     BOOST_CHECK_CLOSE(-tree.at("W3").rates[0] * 86400.0, 1100.0, 1e-6);
 }
+
+// ---------------------------------------------------------------------------
+// Subsea manifolds (automatic choke): the group's wells take their share by
+// their own rates at the choke's THP, up to their bounds with the choke open.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr double kDay = 86400.0;
+
+// A well node, its rates at the choke's THP, its bound with the choke open as
+// its one limit. Unavailable for group control, as the schedule makes the
+// wells of an autochoke group.
+ProdGroupTreeNode<double> manifoldTestWell(const std::string& name, const std::string& parent,
+                                           const double oil, const double water,
+                                           const Well::ProducerCMode mode, const double bound,
+                                           const double eff = 1.0)
+{
+    ProdGroupTreeNode<double> n;
+    n.name = name;
+    n.type = ProdNodeType::Well;
+    n.parent = parent;
+    n.availableForGroupControl = false;
+    n.hasGuideRate = true;
+    n.efficiencyFactor = eff;
+    n.mode = mode;
+    n.modeCategory = ProdNodeModeCategory::Individual;
+    n.rates = {-oil / kDay, -water / kDay, 0.0};
+    n.initialRates = n.rates;
+    n.Limits[mode] = bound / kDay;
+    return n;
+}
+
+// FIELD -> PLAT (ORAT target) -> {B1 -> {W1, W2}, W3 (GRUP, ORAT 2000)}, B1 a
+// manifold. At the choke's THP W1 makes 300 oil and 75 water, W2 100 and 100
+// with efficiency 0.5: B1 makes 350 oil. With the choke open, W1 is bounded
+// by its THP capacity (600 in all: 480 oil), W2 by its own ORAT limit (200):
+// B1's capacity is 580 oil.
+ProdGroupTreeBalancer::Tree<double>
+buildManifoldTree(const double target, const bool available,
+                  const std::optional<double>& ownOrat, const bool mark = true)
+{
+    ProdGroupTreeBalancer::Tree<double> tree;
+    {
+        ProdGroupTreeNode<double> n;
+        n.name = "FIELD";
+        n.type = ProdNodeType::Group;
+        n.children = {"PLAT"};
+        tree.emplace(n.name, std::move(n));
+    }
+    {
+        ProdGroupTreeNode<double> n;
+        n.name = "PLAT";
+        n.type = ProdNodeType::Group;
+        n.parent = "FIELD";
+        n.children = {"B1", "W3"};
+        n.modeCategory = ProdNodeModeCategory::Individual;
+        n.mode = Well::ProducerCMode::ORAT;
+        n.preferredMode = Group::ProductionCMode::ORAT;
+        n.Limits[Well::ProducerCMode::ORAT] = target / kDay;
+        tree.emplace(n.name, std::move(n));
+    }
+    {
+        ProdGroupTreeNode<double> n;
+        n.name = "B1";
+        n.type = ProdNodeType::Group;
+        n.parent = "PLAT";
+        n.children = {"W1", "W2"};
+        n.availableForGroupControl = available;
+        n.rates = {-350.0 / kDay, -125.0 / kDay, 0.0};
+        n.initialRates = n.rates;
+        n.preferredMode = Group::ProductionCMode::FLD;
+        if (ownOrat) {
+            n.preferredMode = Group::ProductionCMode::ORAT;
+            n.mode = Well::ProducerCMode::ORAT;
+            n.Limits[Well::ProducerCMode::ORAT] = *ownOrat / kDay;
+        }
+        tree.emplace(n.name, std::move(n));
+    }
+    tree.emplace("W1", manifoldTestWell("W1", "B1", 300.0, 75.0, Well::ProducerCMode::THP, 600.0));
+    tree.emplace("W2", manifoldTestWell("W2", "B1", 100.0, 100.0, Well::ProducerCMode::ORAT, 200.0,
+                                        0.5));
+    auto w3 = manifoldTestWell("W3", "PLAT", 1000.0, 0.0, Well::ProducerCMode::ORAT, 2000.0);
+    w3.availableForGroupControl = true;
+    w3.mode = Well::ProducerCMode::GRUP;
+    w3.modeCategory = ProdNodeModeCategory::Group;
+    tree.emplace("W3", std::move(w3));
+    if (mark) {
+        ProdGroupTreeBalancer::markManifold(tree, std::string("B1"));
+    }
+    return tree;
+}
+
+double oilPerDay(const ProdGroupTreeBalancer::Tree<double>& tree, const std::string& name)
+{
+    return -tree.at(name).rates[0] * kDay;
+}
+
+// W1 and W2 at their rates at the choke's THP scaled by \p scale (their
+// fractions kept).
+void checkManifoldSplit(const ProdGroupTreeBalancer::Tree<double>& tree, const double scale)
+{
+    BOOST_CHECK_CLOSE(oilPerDay(tree, "W1"), 300.0 * scale, 1e-6);
+    BOOST_CHECK_CLOSE(-tree.at("W1").rates[1] * kDay, 75.0 * scale, 1e-6);
+    BOOST_CHECK_CLOSE(oilPerDay(tree, "W2"), 100.0 * scale, 1e-6);
+    BOOST_CHECK_CLOSE(-tree.at("W2").rates[1] * kDay, 100.0 * scale, 1e-6);
+}
+
+GuideRate wellGuideRates(const Schedule& schedule, const double w3)
+{
+    GuideRate guide_rate{schedule};
+    guide_rate.compute("W1", 0, 0.0, 1.0 / kDay, 0.0, 0.0);
+    guide_rate.compute("W2", 0, 0.0, 2.0 / kDay, 0.0, 0.0);
+    guide_rate.compute("W3", 0, 0.0, w3 / kDay, 0.0, 0.0);
+    return guide_rate;
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(mark_manifold)
+{
+    auto tree = buildManifoldTree(1000.0, true, std::nullopt, /*mark=*/false);
+    BOOST_CHECK(!tree.at("B1").hasGuideRate);
+    ProdGroupTreeBalancer::markManifold(tree, std::string("PLAT"));   // has a child group
+    ProdGroupTreeBalancer::markManifold(tree, std::string("NONE"));
+    BOOST_CHECK(!tree.at("PLAT").isManifold);
+    BOOST_CHECK(!tree.at("W3").guideRateFromRates);
+
+    ProdGroupTreeBalancer::markManifold(tree, std::string("B1"));
+    BOOST_CHECK(tree.at("B1").isManifold);
+    BOOST_CHECK(tree.at("B1").hasGuideRate);
+    for (const auto* w : {"W1", "W2"}) {
+        BOOST_CHECK(tree.at(w).availableForGroupControl);
+        BOOST_CHECK(tree.at(w).guideRateFromRates);
+    }
+    BOOST_CHECK(!tree.at("W3").guideRateFromRates);
+
+    // Without wells in the tree a group is no manifold.
+    ProdGroupTreeNode<double> b2;
+    b2.name = "B2";
+    b2.type = ProdNodeType::Group;
+    b2.children = {"W9"};
+    tree.emplace("B2", b2);
+    ProdGroupTreeBalancer::markManifold(tree, std::string("B2"));
+    BOOST_CHECK(!tree.at("B2").isManifold);
+}
+
+// A FLD manifold is a group-controlled member of PLAT: it takes its share by
+// its wells' ordinary guide rates (W1 1 + 0.5 * W2 2 = 2, as W3's), and
+// splits it by their rates at the choke's THP, up to their bounds.
+BOOST_AUTO_TEST_CASE(fld_manifold_takes_its_share)
+{
+    Opm::Parser parser;
+    const auto deck = parser.parseString(kEmptyDeck);
+    const EclipseState es{deck};
+    const Schedule schedule{deck, es};
+    const auto guide_rate = wellGuideRates(schedule, 2.0);
+    DeferredLogger logger;
+
+    // Share 350, B1's rate at the choke's THP: the wells at theirs.
+    {
+        auto tree = buildManifoldTree(700.0, true, std::nullopt);
+        BOOST_REQUIRE(ProdGroupTreeBalancer::balanceTreeForTesting(tree, guide_rate, 1e-8, logger));
+        BOOST_CHECK(tree.at("B1").modeCategory == ProdNodeModeCategory::Group);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "B1"), 350.0, 1e-6);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "W3"), 350.0, 1e-6);
+        BOOST_CHECK(tree.at("W1").modeCategory == ProdNodeModeCategory::Group);
+        BOOST_CHECK(tree.at("W2").modeCategory == ProdNodeModeCategory::Group);
+        checkManifoldSplit(tree, 1.0);
+    }
+    // Share 500: both scaled alike.
+    {
+        auto tree = buildManifoldTree(1000.0, true, std::nullopt);
+        BOOST_REQUIRE(ProdGroupTreeBalancer::balanceTreeForTesting(tree, guide_rate, 1e-8, logger));
+        BOOST_CHECK(tree.at("B1").modeCategory == ProdNodeModeCategory::Group);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "B1"), 500.0, 1e-6);
+        checkManifoldSplit(tree, 500.0 / 350.0);
+    }
+    // Share 570: W1 at its THP capacity (480 oil), W2 takes the rest (180).
+    {
+        auto tree = buildManifoldTree(1140.0, true, std::nullopt);
+        BOOST_REQUIRE(ProdGroupTreeBalancer::balanceTreeForTesting(tree, guide_rate, 1e-8, logger));
+        BOOST_CHECK(tree.at("B1").modeCategory == ProdNodeModeCategory::Group);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "B1"), 570.0, 1e-6);
+        BOOST_CHECK(tree.at("W1").modeCategory == ProdNodeModeCategory::Individual);
+        BOOST_CHECK(tree.at("W1").mode == Well::ProducerCMode::THP);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "W1"), 480.0, 1e-6);
+        BOOST_CHECK(tree.at("W2").modeCategory == ProdNodeModeCategory::Group);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "W2"), 180.0, 1e-6);
+    }
+    // Share 700, above its capacity (580): the choke open, W3 takes the rest.
+    {
+        auto tree = buildManifoldTree(1400.0, true, std::nullopt);
+        BOOST_REQUIRE(ProdGroupTreeBalancer::balanceTreeForTesting(tree, guide_rate, 1e-8, logger));
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "B1"), 580.0, 1e-6);
+        BOOST_CHECK(tree.at("W1").modeCategory == ProdNodeModeCategory::Individual);
+        BOOST_CHECK(tree.at("W2").modeCategory == ProdNodeModeCategory::Individual);
+        BOOST_CHECK(tree.at("W2").mode == Well::ProducerCMode::ORAT);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "W2"), 200.0, 1e-6);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "W3"), 820.0, 1e-6);
+        BOOST_CHECK(tree.at("W3").modeCategory == ProdNodeModeCategory::Group);
+    }
+}
+
+// A manifold on its own target (not available for group control): at it
+// below its capacity, at its capacity above it; W3 takes the rest of PLAT's.
+BOOST_AUTO_TEST_CASE(manifold_on_its_own_target)
+{
+    Opm::Parser parser;
+    const auto deck = parser.parseString(kEmptyDeck);
+    const EclipseState es{deck};
+    const Schedule schedule{deck, es};
+    const auto guide_rate = wellGuideRates(schedule, 2.0);
+    DeferredLogger logger;
+
+    {
+        auto tree = buildManifoldTree(1000.0, false, 280.0);
+        BOOST_REQUIRE(ProdGroupTreeBalancer::balanceTreeForTesting(tree, guide_rate, 1e-8, logger));
+        BOOST_CHECK(tree.at("B1").modeCategory == ProdNodeModeCategory::Individual);
+        BOOST_CHECK(tree.at("B1").mode == Well::ProducerCMode::ORAT);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "B1"), 280.0, 1e-6);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "W3"), 720.0, 1e-6);
+        checkManifoldSplit(tree, 0.8);
+    }
+    {
+        auto tree = buildManifoldTree(1000.0, false, 700.0);
+        BOOST_REQUIRE(ProdGroupTreeBalancer::balanceTreeForTesting(tree, guide_rate, 1e-8, logger));
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "B1"), 580.0, 1e-6);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "W1"), 480.0, 1e-6);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "W2"), 200.0, 1e-6);
+        BOOST_CHECK_CLOSE(oilPerDay(tree, "W3"), 420.0, 1e-6);
+    }
+}
+
+// A manifold with a guide rate of its own (GCONPROD item 9) takes its share
+// by that, not by its wells': 35 against W3's 15.
+BOOST_AUTO_TEST_CASE(manifold_uses_its_groups_guide_rate)
+{
+    std::string deckString{kEmptyDeck};
+    const std::string schedule_kw{"SCHEDULE\n"};
+    deckString.replace(deckString.find(schedule_kw), schedule_kw.size(),
+                       "SCHEDULE\n"
+                       "GRUPTREE\n 'PLAT' 'FIELD' /\n 'B1' 'PLAT' /\n/\n"
+                       "GCONPROD\n 'B1' 'FLD' 5* 'YES' 35 'OIL' /\n/\n");
+    Opm::Parser parser;
+    const auto deck = parser.parseString(deckString);
+    const EclipseState es{deck};
+    const Schedule schedule{deck, es};
+    auto guide_rate = wellGuideRates(schedule, 15.0 * kDay);
+    guide_rate.compute("B1", 0, 0.0, 350.0, 0.0, 125.0);
+    BOOST_REQUIRE(guide_rate.has("B1"));
+    DeferredLogger logger;
+
+    auto tree = buildManifoldTree(500.0, true, std::nullopt);
+    BOOST_REQUIRE(ProdGroupTreeBalancer::balanceTreeForTesting(tree, guide_rate, 1e-8, logger));
+    BOOST_CHECK(tree.at("B1").modeCategory == ProdNodeModeCategory::Group);
+    BOOST_CHECK_CLOSE(oilPerDay(tree, "B1"), 350.0, 1e-6);
+    BOOST_CHECK_CLOSE(oilPerDay(tree, "W3"), 150.0, 1e-6);
+    checkManifoldSplit(tree, 1.0);
+}

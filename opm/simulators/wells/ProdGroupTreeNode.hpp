@@ -140,6 +140,18 @@ struct ProdGroupTreeNode {
     /// Whether this node is a satellite group with fixed rates from GSATPROD
     bool isSatellite{false};
 
+    // ---- Subsea manifold (automatic choke) ---------------------------------
+    /// A group with an automatic choke and wells only (a subsea manifold,
+    /// NODEPROP item 3): it always has a guide rate (never transparent), see
+    /// markManifold().
+    bool isManifold{false};
+
+    /// A well of a manifold: available for group control within it, its
+    /// guide rate in a mode its own rate in that mode (initialRates), so a
+    /// manifold's rate is split in proportion to its wells' rates. Given at
+    /// the choke's THP, that is the split at a common THP.
+    bool guideRateFromRates{false};
+
     /// Whether this subtree is balanced
     bool isBalanced{false};
 

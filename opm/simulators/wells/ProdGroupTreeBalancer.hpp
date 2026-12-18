@@ -194,6 +194,19 @@ template<class Scalar>
 std::vector<std::string>
 categorizationChanges(const Tree<Scalar>& a, const Tree<Scalar>& b, bool wells = true);
 
+/// Make group \p name of \p tree a subsea manifold with an automatic choke
+/// (ProdGroupTreeNode::isManifold): it always has a guide rate, its group's
+/// own or else the sum of its wells' (weighted by their efficiency factors),
+/// and its wells are available for group control within it with their own
+/// rates as guide rates (ProdGroupTreeNode::guideRateFromRates). With the
+/// wells' rates at the choke's THP and their limits their bounds with the
+/// choke open, the balancer gives the manifold min(its target or share, its
+/// capacity), split as at a common THP while no well is at its bound.
+/// Nothing happens unless the group has wells in the tree and no child
+/// groups.
+template<class Scalar>
+void markManifold(Tree<Scalar>& tree, const std::string& name);
+
 /// Top-level entry point: build tree, balance it, validate, and apply.
 /// All internal functions are implementation details not exposed through this interface.
 ///
@@ -234,7 +247,10 @@ struct BalancedTree
 /// runGroupTreeBalancer()'s own early return. A well in \p rateOverride
 /// enters the tree with those rates instead of its current ones (which fix
 /// its phase fractions), e.g. its potentials when the limits are taken from
-/// the potentials too.
+/// the potentials too. A group in \p chokeGroups is a subsea manifold
+/// (markManifold()): its wells' limits are read as their bounds with the
+/// choke open, and \p rateOverride should give their rates at the choke's
+/// THP.
 template<class Scalar, typename IndexTraits>
 BalancedTree<Scalar> balanceGroupTree(BlackoilWellModelGeneric<Scalar, IndexTraits>& wellModel,
                                       const SummaryState& summaryState,
@@ -242,11 +258,13 @@ BalancedTree<Scalar> balanceGroupTree(BlackoilWellModelGeneric<Scalar, IndexTrai
                                       Scalar tol,
                                       const std::unordered_map<std::string, std::pair<int, Scalar>>& limits,
                                       DeferredLogger& logger,
-                                      const WellRateMap<Scalar>* rateOverride = nullptr);
+                                      const WellRateMap<Scalar>* rateOverride = nullptr,
+                                      const std::unordered_set<std::string>* chokeGroups = nullptr);
 
 /// Commit a balanced tree to WellState/GroupState: each producer's
-/// production_cmode (GRUP for a Group-category well, its own limiting mode for
-/// an Individual one), its group target and fallback target, and each group's
+/// production_cmode (GRUP for a Group-category well, THP for one of a
+/// manifold, its own limiting mode for an Individual one), its group target
+/// and fallback target (none for a manifold's well), and each group's
 /// production control mode.
 ///
 /// \p commitRates additionally writes the tree's well and group rates. That is
