@@ -1046,13 +1046,12 @@ computeRatiosForSorting(const Tree<Scalar>& tree, const std::vector<std::string>
         if (tree.count(childName) == 0) continue;
         const auto& child = tree.at(childName);
 
-        if (child.Limits.empty()) {
-            continue;  // ratios[k] already infinity
-        }
         // For 'None' nodes, the node is already limited by its children.
         // Use current node rates (converted to parent frame via efficiencyFactor) as
         // per-phase limits.  rateSums and guideRateSums are already in parent frame, so
-        // the limit must be scaled consistently.
+        // the limit must be scaled consistently. This holds for a node without limits of
+        // its own too (a group with a guide rate whose wells are all at theirs): sorted
+        // last, it would keep the share it cannot take from its siblings.
         // Accumulated efficiency from this child to the origin: converts the
         // child's native-frame limit to the origin frame consistently with the
         // accEff-scaled guideRateSums set by resetRatesAndGuideRateSums.
@@ -1069,6 +1068,10 @@ computeRatiosForSorting(const Tree<Scalar>& tree, const std::vector<std::string>
             }
             ratios[k] = std::max(minAlpha, Scalar(0));
             continue;
+        }
+
+        if (child.Limits.empty()) {
+            continue;  // ratios[k] already infinity
         }
 
         // rateSums and guideRateSums are in the origin frame (scaled by accEff).

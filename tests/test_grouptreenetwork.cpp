@@ -44,6 +44,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -696,4 +697,63 @@ BOOST_AUTO_TEST_CASE(satellite_group_contributes_a_fixed_three_phase_rate)
     BOOST_CHECK_CLOSE((*sat.satelliteRates)[0] * 86400.0, 1000.0, 1e-6);   // oil
     BOOST_CHECK_CLOSE((*sat.satelliteRates)[1] * 86400.0, 50.0, 1e-6);    // water
     BOOST_CHECK_CLOSE((*sat.satelliteRates)[2] * 86400.0, 200.0, 1e-6);   // gas
+}
+
+// A group with a guide rate but no limits of its own, short of its share
+// because its well is at its own limit, leaves the rest to its siblings:
+// FIELD -> PLAT (ORAT 1400) -> {G1 -> {W1 (ORAT 300)}, W3 (ORAT 2000)}, G1
+// and W3 with equal guide rates. Without limits G1 used to sort last, after
+// W3 had taken its half, and the re-sorts never moved it: W3 stayed at 700.
+BOOST_AUTO_TEST_CASE(group_short_of_its_share_leaves_the_rest_to_its_siblings)
+{
+    Opm::Parser parser;
+    const auto deck = parser.parseString(kEmptyDeck);
+    const EclipseState es{deck};
+    const Schedule schedule{deck, es};
+    GuideRate guide_rate{schedule};
+    guide_rate.compute("G1", 0, 0.0, 2.0 / 86400.0, 0.0, 0.0);   // its potential
+    guide_rate.compute("W1", 0, 0.0, 2.0 / 86400.0, 0.0, 0.0);
+    guide_rate.compute("W3", 0, 0.0, 2.0 / 86400.0, 0.0, 0.0);
+    DeferredLogger logger;
+
+    ProdGroupTreeBalancer::Tree<double> tree;
+    auto addGroup = [&](const std::string& name, const std::string& parent,
+                        const std::vector<std::string>& kids) -> ProdGroupTreeNode<double>& {
+        ProdGroupTreeNode<double> n;
+        n.name = name;
+        n.type = ProdNodeType::Group;
+        n.parent = parent;
+        n.children = kids;
+        n.rates = {-300.0 / 86400.0, 0.0, 0.0};
+        n.initialRates = n.rates;
+        return tree.emplace(name, std::move(n)).first->second;
+    };
+    addGroup("FIELD", "", {"PLAT"});
+    auto& plat = addGroup("PLAT", "FIELD", {"G1", "W3"});
+    plat.modeCategory = ProdNodeModeCategory::Individual;
+    plat.mode = Well::ProducerCMode::ORAT;
+    plat.preferredMode = Group::ProductionCMode::ORAT;
+    plat.Limits[Well::ProducerCMode::ORAT] = 1400.0 / 86400.0;
+    addGroup("G1", "PLAT", {"W1"}).hasGuideRate = true;
+    for (const auto& [name, parent, cap] : {std::tuple{"W1", "G1", 300.0},
+                                            std::tuple{"W3", "PLAT", 2000.0}}) {
+        ProdGroupTreeNode<double> n;
+        n.name = name;
+        n.type = ProdNodeType::Well;
+        n.parent = parent;
+        n.mode = Well::ProducerCMode::GRUP;
+        n.hasGuideRate = true;
+        n.Limits[Well::ProducerCMode::ORAT] = cap / 86400.0;
+        n.rates = {-300.0 / 86400.0, 0.0, 0.0};
+        n.initialRates = n.rates;
+        tree.emplace(name, std::move(n));
+    }
+
+    BOOST_REQUIRE(ProdGroupTreeBalancer::balanceTreeForTesting(tree, guide_rate, 1e-8, logger));
+    BOOST_CHECK(tree.at("PLAT").modeCategory == ProdNodeModeCategory::Individual);
+    BOOST_CHECK_CLOSE(-tree.at("PLAT").rates[0] * 86400.0, 1400.0, 1e-6);
+    BOOST_CHECK(tree.at("G1").modeCategory == ProdNodeModeCategory::None);
+    BOOST_CHECK_CLOSE(-tree.at("W1").rates[0] * 86400.0, 300.0, 1e-6);
+    BOOST_CHECK(tree.at("W3").modeCategory == ProdNodeModeCategory::Group);
+    BOOST_CHECK_CLOSE(-tree.at("W3").rates[0] * 86400.0, 1100.0, 1e-6);
 }
