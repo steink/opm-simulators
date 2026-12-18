@@ -1325,6 +1325,14 @@ logCategorizationCheck(const GroupTreeSolve& solved,
             log(fmt::format("GroupTreeCheck   Active group cannot meet target: {} ({}): members reach at "
                             "most {:.6g} m3/d, target {:.6g}", i.name, mode, rate(i.value), rate(i.bound)));
             break;
+        case Issue::Kind::ManifoldOffTarget:
+            log(fmt::format("GroupTreeCheck   manifold off target: {} ({}): wells total {:.6g} m3/d, "
+                            "target {:.6g}", i.name, mode, rate(i.value), rate(i.bound)));
+            break;
+        case Issue::Kind::ManifoldThpBelowNode:
+            log(fmt::format("GroupTreeCheck   manifold THP below its node: {}: {:.3f} bar, node "
+                            "{:.3f} bar", i.name, i.value / unit::barsa, i.bound / unit::barsa));
+            break;
         }
     }
     for (const auto& p : pass_through) {
